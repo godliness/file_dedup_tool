@@ -1,0 +1,559 @@
+import argparse
+import os
+import sqlite3
+import time
+import shutil
+import logging
+import logging.handlers
+import signal
+import warnings
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Tuple, Optional
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+logger = logging.getLogger("dedup")
+STOP_EVENT = threading.Event()
+RUN_TS: Optional[str] = None
+
+
+def connect_db(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS datasets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dataset_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            size INTEGER,
+            modified_at INTEGER,
+            UNIQUE(dataset_id, path),
+            FOREIGN KEY(dataset_id) REFERENCES datasets(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_images_dataset_hash ON images(dataset_id, hash)
+        """
+    )
+    conn.commit()
+    logger.debug("数据库结构已确保")
+
+
+def get_or_create_dataset(conn: sqlite3.Connection, name: str) -> int:
+    cur = conn.execute("SELECT id FROM datasets WHERE name = ?", (name,))
+    row = cur.fetchone()
+    if row:
+        logger.info(f"使用已存在数据集: {name}")
+        return row[0]
+    ts = int(time.time())
+    conn.execute("INSERT INTO datasets(name, created_at) VALUES(?, ?)", (name, ts))
+    conn.commit()
+    did = conn.execute("SELECT id FROM datasets WHERE name = ?", (name,)).fetchone()[0]
+    logger.info(f"创建数据集: {name}")
+    return did
+
+
+def is_image_file(path: str) -> bool:
+    base = os.path.basename(path)
+    if base.startswith("._"):
+        return False
+    bl = base.lower()
+    if bl in {"thumbs.db", "desktop.ini", ".ds_store"}:
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    return ext in {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tiff", ".webp"}
+
+
+def compute_dhash(path: str, hash_size: int = 32) -> Optional[int]:
+    if Image is None:
+        logger.error("Pillow未安装，请先安装：pip install Pillow")
+        raise RuntimeError("Pillow未安装，请先安装：pip install Pillow")
+    try:
+        with Image.open(path) as img:
+            img = img.convert("L")
+            img = img.resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+            pixels = list(img.getdata())
+            width = hash_size + 1
+            diffs = []
+            for row in range(hash_size):
+                i = row * width
+                for col in range(hash_size):
+                    left = pixels[i + col]
+                    right = pixels[i + col + 1]
+                    diffs.append(1 if left < right else 0)
+            value = 0
+            for bit in diffs:
+                value = (value << 1) | bit
+            return value
+    except Exception as e:
+        logger.warning(f"dhash计算失败: {path} 错误: {e}")
+        return None
+
+
+def hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def list_image_files(root: str) -> List[str]:
+    items = []
+    for base, _, files in os.walk(root):
+        for f in files:
+            p = os.path.join(base, f)
+            if is_image_file(p):
+                logger.debug(f"图片文件: {p}")
+                items.append(p)
+            else:
+                logger.debug(f"非图片文件，已跳过: {p}")
+    return items
+
+
+def insert_image(conn: sqlite3.Connection, dataset_id: int, path: str, hash_val: int) -> None:
+    try:
+        stat = os.stat(path)
+        conn.execute(
+            "INSERT OR IGNORE INTO images(dataset_id, path, hash, size, modified_at) VALUES(?, ?, ?, ?, ?)",
+            (dataset_id, path, format(hash_val, "x"), stat.st_size, int(stat.st_mtime)),
+        )
+    except Exception:
+        conn.execute(
+            "INSERT OR IGNORE INTO images(dataset_id, path, hash) VALUES(?, ?, ?)",
+            (dataset_id, path, format(hash_val, "x")),
+        )
+    logger.debug(f"登记唯一图片: {path}")
+
+
+def delete_image_record(conn: sqlite3.Connection, dataset_id: int, path: str) -> None:
+    conn.execute("DELETE FROM images WHERE dataset_id = ? AND path = ?", (dataset_id, path))
+    conn.commit()
+
+
+def fetch_existing_hashes(conn: sqlite3.Connection, dataset_id: int) -> List[Tuple[str, int]]:
+    cur = conn.execute("SELECT path, hash FROM images WHERE dataset_id = ?", (dataset_id,))
+    rows = []
+    for row in cur.fetchall():
+        p = row[0]
+        hv_raw = row[1]
+        if isinstance(hv_raw, int):
+            hv = hv_raw
+        else:
+            try:
+                hv = int(str(hv_raw), 16)
+            except Exception:
+                hv = None
+        if hv is not None:
+            rows.append((p, hv))
+    return rows
+
+
+
+
+def ensure_dir(path: str) -> None:
+    os.makedirs(path, exist_ok=True)
+
+
+def _is_zero_size(path: str) -> bool:
+    try:
+        return os.path.getsize(path) == 0
+    except Exception:
+        return False
+
+
+def move_duplicate(src_root: str, dup_root: str, file_path: str, dist: Optional[int] = None, base: Optional[str] = None) -> str:
+    rel = os.path.relpath(file_path, src_root)
+    dst = os.path.join(dup_root, rel)
+    ensure_dir(os.path.dirname(dst))
+    shutil.move(file_path, dst)
+    if dist is not None:
+        if base is not None:
+            logger.info(f"剪切重复图片: {file_path} -> {dst} 距离={dist} 基准={base}")
+        else:
+            logger.info(f"剪切重复图片: {file_path} -> {dst} 距离={dist}")
+        rep_logger = logging.getLogger("dedup.report")
+        if rep_logger.handlers:
+            try:
+                rep_logger.info(f"基准={base or ''} 剪切源={file_path} 剪切目标={dst} 距离={dist}")
+            except Exception:
+                pass
+    else:
+        logger.info(f"剪切重复图片: {file_path} -> {dst}")
+    return dst
+
+
+def move_damaged(src_root: str, bad_root: str, file_path: str, reason: str) -> str:
+    rel = os.path.relpath(file_path, src_root)
+    dst = os.path.join(bad_root, rel)
+    ensure_dir(os.path.dirname(dst))
+    shutil.move(file_path, dst)
+    logger.warning(f"剪切损坏图片: {file_path} -> {dst} 原因={reason}")
+    dam_logger = logging.getLogger("dedup.damage")
+    if dam_logger.handlers:
+        try:
+            dam_logger.info(f"源文件={file_path} 剪切目标={dst} 原因={reason}")
+        except Exception:
+            pass
+    return dst
+
+
+def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, threshold: int, hash_size: int, workers: Optional[int] = None) -> Tuple[int, int, List[Tuple[str, str, int]]]:
+    dataset_id = get_or_create_dataset(conn, dataset_name)
+    ensure_schema(conn)
+    if workers is None:
+        cpu = os.cpu_count() or 1
+        workers = max(1, cpu * 2)
+    logger.info(f"开始去重 数据集={dataset_name} 目录={src_root} 阈值={threshold} 尺寸={hash_size} 并发={workers}")
+    files = list_image_files(src_root)
+    logger.info(f"发现图片文件: {len(files)}")
+    existing = fetch_existing_hashes(conn, dataset_id)
+    existing_paths = {p for p, _ in existing}
+    existing_hashes = [h for _, h in existing]
+    dup_root = src_root.rstrip("\\/") + "_重复"
+    bad_root = src_root.rstrip("\\/") + "_损坏"
+    ensure_dir(dup_root)
+    ensure_dir(bad_root)
+    rep_logger = logging.getLogger("dedup.report")
+    dam_logger = logging.getLogger("dedup.damage")
+    dup_report_path = os.path.join(dup_root, f"重复报告_{RUN_TS}.txt")
+    bad_report_path = os.path.join(bad_root, f"损坏报告_{RUN_TS}.txt")
+    rep_handler_added = False
+    dam_handler_added = False
+    inserted = 0
+    moved = 0
+    damaged = 0
+    details: List[Tuple[str, str, int]] = []
+    to_process = [f for f in files if f not in existing_paths]
+    total_files = len(files)
+    processed = total_files - len(to_process)
+    step = max(1, total_files // 100) if total_files > 0 else 1
+    last_print = time.time()
+    logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files) if total_files else 100}%)")
+    if to_process:
+        zero_files: List[str] = []
+        to_hash: List[str] = []
+        with ThreadPoolExecutor(max_workers=workers) as cex:
+            flags = list(cex.map(_is_zero_size, to_process))
+        for f, is_zero in zip(to_process, flags):
+            if is_zero:
+                zero_files.append(f)
+            else:
+                to_hash.append(f)
+        if zero_files:
+            if not dam_handler_added:
+                fh2 = logging.FileHandler(bad_report_path, mode="a", encoding="utf-8")
+                fh2.setLevel(logging.INFO)
+                fh2.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+                dam_logger.addHandler(fh2)
+                dam_logger.propagate = False
+                dam_logger.info(f"数据集={dataset_name} 扫描目录={src_root} 总文件数={len(files)}")
+                dam_handler_added = True
+            with ThreadPoolExecutor(max_workers=workers) as mex:
+                results = list(mex.map(lambda p: (p, move_damaged(src_root, bad_root, p, "空文件")), zero_files))
+            for f0, dst_bad0 in results:
+                damaged += 1
+                processed += 1
+                if processed % step == 0 or processed == total_files or (time.time() - last_print) >= 5:
+                    last_print = time.time()
+                    logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files)}%)")
+        if to_hash:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                iterator = ex.map(lambda p: compute_dhash(p, hash_size), to_hash)
+                bad_hash_files: List[str] = []
+                for f, hv in zip(to_hash, iterator):
+                    if STOP_EVENT.is_set():
+                        try:
+                            ex.shutdown(wait=False, cancel_futures=True)
+                        except Exception:
+                            pass
+                        logger.info("检测到中断，停止去重任务")
+                        break
+                    if hv is None:
+                        bad_hash_files.append(f)
+                        processed += 1
+                        if processed % step == 0 or processed == total_files or (time.time() - last_print) >= 5:
+                            last_print = time.time()
+                            logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files)}%)")
+                        continue
+                    best_dist = None
+                    best_path = None
+                    if existing_hashes:
+                        for ep, eh in existing:
+                            d = hamming(hv, eh)
+                            if best_dist is None or d < best_dist:
+                                best_dist = d
+                                best_path = ep
+                    is_dup = best_dist is not None and best_dist <= threshold
+                    if is_dup:
+                        if not rep_handler_added:
+                            fh1 = logging.FileHandler(dup_report_path, mode="a", encoding="utf-8")
+                            fh1.setLevel(logging.INFO)
+                            fh1.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+                            rep_logger.addHandler(fh1)
+                            rep_logger.propagate = False
+                            rep_logger.info(f"数据集={dataset_name} 扫描目录={src_root} 阈值={threshold} dhash尺寸={hash_size} 总文件数={len(files)}")
+                            rep_handler_added = True
+                        dst = move_duplicate(src_root, dup_root, f, best_dist if best_dist is not None else -1, best_path)
+                        moved += 1
+                        details.append((f, dst, best_dist if best_dist is not None else -1))
+                        
+                    else:
+                        insert_image(conn, dataset_id, f, hv)
+                        existing_paths.add(f)
+                        existing_hashes.append(hv)
+                        existing.append((f, hv))
+                        inserted += 1
+                    processed += 1
+                    if processed % step == 0 or processed == total_files or (time.time() - last_print) >= 5:
+                        last_print = time.time()
+                        logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files)}%)")
+                if bad_hash_files:
+                    if not dam_handler_added:
+                        fh2 = logging.FileHandler(bad_report_path, mode="a", encoding="utf-8")
+                        fh2.setLevel(logging.INFO)
+                        fh2.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+                        dam_logger.addHandler(fh2)
+                        dam_logger.propagate = False
+                        dam_logger.info(f"数据集={dataset_name} 扫描目录={src_root} 总文件数={len(files)}")
+                        dam_handler_added = True
+                    with ThreadPoolExecutor(max_workers=workers) as mex2:
+                        results2 = list(mex2.map(lambda p: (p, move_damaged(src_root, bad_root, p, "无法识别图片")), bad_hash_files))
+                    for f2, dst_bad2 in results2:
+                        damaged += 1
+                        
+    conn.commit()
+    if total_files:
+        logger.info(f"处理进度: {total_files}/{total_files} (100%)")
+    logger.info(f"去重完成 新增唯一={inserted} 剪切重复={moved} 损坏剪切={damaged}")
+    if rep_handler_added:
+        try:
+            rep_logger.info(f"统计: 唯一文件数={inserted} 重复文件数={moved}")
+        except Exception as e:
+            logger.warning(f"重复报告记录失败: {e}")
+    if dam_handler_added:
+        try:
+            dam_logger.info(f"统计: 损坏文件数={damaged}")
+        except Exception as e:
+            logger.warning(f"损坏报告记录失败: {e}")
+    return inserted, moved, details
+
+
+def cmd_create_dataset(conn: sqlite3.Connection, name: str) -> None:
+    ensure_schema(conn)
+    get_or_create_dataset(conn, name)
+    logger.info(f"数据集已准备: {name}")
+
+
+def delete_dataset(conn: sqlite3.Connection, name: str) -> Tuple[bool, int]:
+    ensure_schema(conn)
+    cur = conn.execute("SELECT id FROM datasets WHERE name = ?", (name,))
+    row = cur.fetchone()
+    if not row:
+        logger.info(f"数据集不存在: {name}")
+        return False, 0
+    did = row[0]
+    cnt = conn.execute("SELECT COUNT(*) FROM images WHERE dataset_id = ?", (did,)).fetchone()[0]
+    conn.execute("DELETE FROM datasets WHERE id = ?", (did,))
+    conn.commit()
+    logger.info(f"已删除数据集: {name} 关联图片: {cnt}")
+    return True, int(cnt)
+
+
+def list_datasets(conn: sqlite3.Connection) -> List[Tuple[int, str, int, int]]:
+    ensure_schema(conn)
+    cur = conn.execute(
+        """
+        SELECT d.id, d.name, d.created_at, COUNT(i.id) as cnt
+        FROM datasets d
+        LEFT JOIN images i ON i.dataset_id = d.id
+        GROUP BY d.id, d.name, d.created_at
+        ORDER BY d.created_at ASC
+        """
+    )
+    rows = cur.fetchall()
+    return [(int(r[0]), str(r[1]), int(r[2]), int(r[3])) for r in rows]
+
+
+
+
+def rename_dataset(conn: sqlite3.Connection, old: str, new: str) -> Tuple[bool, str]:
+    ensure_schema(conn)
+    if old == new:
+        return False, "新旧名称相同"
+    cur = conn.execute("SELECT id FROM datasets WHERE name = ?", (old,))
+    row = cur.fetchone()
+    if not row:
+        return False, "原名称不存在"
+    cur2 = conn.execute("SELECT id FROM datasets WHERE name = ?", (new,))
+    row2 = cur2.fetchone()
+    if row2:
+        return False, "新名称已存在"
+    conn.execute("UPDATE datasets SET name = ? WHERE name = ?", (new, old))
+    conn.commit()
+    logger.info(f"重命名数据集: {old} -> {new}")
+    return True, "OK"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="图片去重脚本，SQLite存储，dhash阈值可配置")
+    p.add_argument("--db", default="file_dedup.db", help="数据库文件路径")
+    p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="日志级别")
+    p.add_argument("--log-file", default="dedup.log", help="日志文件路径")
+    p.add_argument("--allow-large", action="store_true", help="允许处理超大图片，关闭Pillow的像素限制")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("create-dataset", help="创建数据集")
+    c.add_argument("--name", required=True, help="数据集名称")
+    r = sub.add_parser("delete-dataset", help="删除数据集及其索引")
+    r.add_argument("--name", required=True, help="数据集名称")
+    l = sub.add_parser("list-datasets", help="列出数据集及图片数")
+    rn = sub.add_parser("rename-dataset", help="修改数据集名称")
+    rn.add_argument("--old", required=True, help="原数据集名称")
+    rn.add_argument("--new", required=True, help="新数据集名称")
+    d = sub.add_parser("dedupe", help="在数据集内对目录进行去重")
+    d.add_argument("--dataset", required=True, help="数据集名称")
+    d.add_argument("--path", required=True, help="需要去重的目录路径")
+    d.add_argument("--threshold", type=int, default=20, help="dhash汉明距离阈值")
+    d.add_argument("--hash-size", type=int, default=32, help="dhash尺寸")
+    d.add_argument("--workers", type=int, help="并发线程数，不指定则为CPU×2")
+    return p
+
+
+class DateSizeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    def __init__(self, filename: str, maxBytes: int, encoding: str = "utf-8"):
+        super().__init__(filename, mode="a", maxBytes=maxBytes, backupCount=0, encoding=encoding)
+    def doRollover(self):
+        if self.stream:
+            try:
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+        try:
+            base = self.baseFilename
+            dirn = os.path.dirname(base)
+            name_root, ext = os.path.splitext(os.path.basename(base))
+            if not ext:
+                ext = ".log"
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            dst = os.path.join(dirn, f"{name_root}_{ts}{ext}")
+            if os.path.exists(base):
+                try:
+                    os.replace(base, dst)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            self.stream = self._open()
+        except Exception:
+            self.stream = None
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    global RUN_TS
+    RUN_TS = time.strftime("%Y%m%d_%H%M%S")
+    try:
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            root.removeHandler(h)
+        root.setLevel(logging.DEBUG)
+        fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+        ch = logging.StreamHandler()
+        ch.setLevel(getattr(logging, args.log_level.upper()))
+        ch.setFormatter(fmt)
+        root.addHandler(ch)
+        base_dir = os.path.dirname(args.log_file)
+        base_name = os.path.basename(args.log_file)
+        log_dir = base_dir
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir if log_dir else "", base_name)
+        max_mb = 50
+        try:
+            max_mb = int(os.environ.get("LOG_MAX_MB", str(max_mb)))
+        except Exception:
+            pass
+        fh = DateSizeRotatingFileHandler(log_path, maxBytes=max_mb * 1024 * 1024, encoding="utf-8")
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+        logging.captureWarnings(True)
+        logger.info(f"日志输出到文件: {log_path}")
+    except Exception as e:
+        logger.warning(f"日志文件配置失败: {e}")
+    if Image is not None:
+        try:
+            Image.MAX_IMAGE_PIXELS = None
+            warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
+            logger.info("已允许处理超大图片")
+        except Exception as e:
+            logger.warning(f"大图限制或警告配置失败: {e}")
+    def _on_sigint(signum, frame):
+        STOP_EVENT.set()
+        logger.warning("收到中断信号，正在尝试停止...")
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except Exception:
+        pass
+    conn = connect_db(args.db)
+    ensure_schema(conn)
+    try:
+        if args.cmd == "create-dataset":
+            cmd_create_dataset(conn, args.name)
+            print(f"数据集已准备：{args.name}")
+            return
+        if args.cmd == "delete-dataset":
+            ok, cnt = delete_dataset(conn, args.name)
+            if ok:
+                print(f"已删除数据集：{args.name}，关联图片：{cnt}")
+            else:
+                print(f"数据集不存在：{args.name}")
+            return
+        if args.cmd == "list-datasets":
+            items = list_datasets(conn)
+            print("数据集列表：")
+            for did, name, ts, cnt in items:
+                dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+                print(f"id={did} name={name} created={dt} count={cnt}")
+            return
+        if args.cmd == "rename-dataset":
+            ok, msg = rename_dataset(conn, args.old, args.new)
+            if ok:
+                print(f"已重命名数据集：{args.old} -> {args.new}")
+            else:
+                print(f"重命名失败：{msg}")
+            return
+        if args.cmd == "dedupe":
+            inserted, moved, details = dedupe_dataset(conn, args.dataset, args.path, args.threshold, args.hash_size, args.workers)
+            print(f"新增唯一图片: {inserted}")
+            print(f"剪切重复图片: {moved}")
+            for src, dst, dist in details[:50]:
+                print(f"重复: {src} -> {dst} 距离={dist}")
+            return
+    except KeyboardInterrupt:
+        STOP_EVENT.set()
+        logger.warning("用户中断，已停止当前任务")
+
+
+if __name__ == "__main__":
+    main()
