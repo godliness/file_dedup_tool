@@ -430,7 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("dedupe", help="在数据集内对目录进行去重")
     d.add_argument("--dataset", required=True, help="数据集名称")
     d.add_argument("--path", required=True, help="需要去重的目录路径")
-    d.add_argument("--threshold", type=int, default=20, help="dhash汉明距离阈值")
+    d.add_argument("--threshold", type=int, default=80, help="dhash汉明距离阈值")
     d.add_argument("--hash-size", type=int, default=32, help="dhash尺寸")
     d.add_argument("--workers", type=int, help="并发线程数，不指定则为CPU×2")
     return p
