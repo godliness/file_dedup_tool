@@ -1,157 +1,99 @@
-# 图片去重脚本（Python + SQLite + dhash）
+# 图片去重工具箱 (FileDedupTool)
 
-本项目提供一个基于 Python 的图片去重脚本，使用 SQLite 存储数据集与图片索引，采用 dhash 进行相似度判断，并将判定为重复的图片剪切到同级目录的 `_重复` 文件夹。
+本项目提供一个带图形界面（GUI）的图片去重工具，基于 dhash 算法和汉明距离进行相似度判断，使用 SQLite 存储索引。
 
-## 环境要求
-- Python 3.8+
-- Pillow（图像处理库）
+**核心特点：**
+- **可视化操作**：通过界面即可完成去重、查看结果、撤销操作，无需命令行。
+- **智能去重**：支持多种哈希尺寸（4~64位）和阈值调整，自动剪切重复图片到 `_重复` 目录。
+- **一键撤销**：支持撤销最后一次去重操作，自动恢复文件位置并清理数据库记录。
+- **结果比对**：内置图片查看器，可直接加载去重报告，对比基准图片和被剪切的重复图片。
 
-安装依赖：
+---
 
-```bash
-pip install Pillow
-```
+## 1. 获取与运行
 
-## 支持的图片格式
-- .jpg, .jpeg, .png, .bmp, .gif, .tiff, .webp
+### 方式一：直接运行 EXE（推荐）
+如果你已经获得了 `FileDedupTool.exe`，直接双击运行即可。
 
-## 快速开始
-1. 进入项目目录：
+### 方式二：从源码构建
+如果你需要自己编译 EXE 文件，请按照以下步骤操作：
+
+1. **环境要求**：安装 Python 3.8+。
+2. **安装依赖**：
    ```bash
-   cd c:\Users\EDY\Desktop\file_dedup
+   pip install -r requirements.txt
    ```
-2. 创建数据集（按名称隔离去重范围）：
+3. **构建 EXE**：
+   双击运行 `build_exe.bat`，或在命令行执行：
    ```bash
-   python dedup_images.py create-dataset --name 相册2024
+   pyinstaller --noconsole --onefile --name "FileDedupTool" --hidden-import=PIL --hidden-import=sqlite3 --hidden-import=tkinter gui_app.py
    ```
-3. 指定目录进行去重：
-   ```bash
-   python dedup_images.py dedupe --dataset 相册2024 --path "C:\\Users\\EDY\\Pictures" 
-   ```
-   - 完成后，重复图片会被剪切到与 `--path` 同级、同名加后缀 `_重复` 的目录中，例如：`C:\\Users\\EDY\\Pictures_重复`。
+   构建完成后，可执行文件位于 `dist/FileDedupTool.exe`。
 
-## 命令与参数
-### create-dataset
-创建或准备一个数据集（若已存在则复用）。
+---
 
-```bash
-python dedup_images.py create-dataset --name <数据集名称> [--db <数据库文件路径>]
-```
-- `--name`：数据集名称（必填）。
-- `--db`：可选，SQLite 数据库文件路径，默认 `file_dedup.db`。
+## 2. 功能使用指南
 
-### delete-dataset
-删除数据集及其索引（不会删除实际图片文件）。
+工具主要分为三个标签页：
 
-```bash
-python dedup_images.py delete-dataset --name <数据集名称> [--db <数据库文件路径>]
-```
-- `--name`：数据集名称（必填）。
-- `--db`：可选，SQLite 数据库文件路径，默认 `file_dedup.db`。
+### 2.1 去重管理 (Deduplication)
+这是主工作区，用于执行去重任务。
 
-### list-datasets
-列出所有数据集并统计各自图片数量，便于定位与删除。
+1. **数据集管理**：
+   - 输入数据集名称（如 "相册2024"），点击 **创建**。
+   - 数据集用于隔离不同批次的索引，避免混淆。
+2. **选择目标路径**：
+   - 点击 **浏览...** 选择包含图片的文件夹。
+3. **参数配置**：
+   - **哈希位数 (Hash Size)**：决定指纹的精细度。位数越高，对比越严格，但也越慢。
+   - **阈值 (Threshold)**：决定相似度的容忍度。值越小，要求越相似。
+   - *提示：选择哈希位数时，阈值滑块会自动跳转到推荐的最小范围。*
+4. **开始去重**：
+   - 点击 **开始去重** 按钮，程序将自动扫描、计算并移动重复文件。
+   - 重复文件会被移动到同级目录下的 `_重复` 文件夹中（如 `D:\Photos` -> `D:\Photos_重复`）。
 
-```bash
-python dedup_images.py list-datasets [--db <数据库文件路径>]
-```
-- `--db`：可选，SQLite 数据库文件路径，默认 `file_dedup.db`。
+**推荐配置参考：**
 
-### rename-dataset
-修改数据集名称（仅变更名称，不影响内部图片索引）。
+| Hash Size | 推荐阈值范围 | 对应比例 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **4** (16位) | 1-3 | 6%-19% | 极速粗略筛选 |
+| **8** (64位) | 5-10 | 8%-16% | **通用默认** |
+| **16** (256位) | 10-25 | 4%-10% | 高精度 |
+| **32** (1024位)| 20-80 | 2%-8% | 超高精度 |
+| **64** (4096位)| 80-300 | 2%-7% | 极度严格 |
 
-```bash
-python dedup_images.py rename-dataset --old <原名称> --new <新名称> [--db <数据库文件路径>]
-```
-- `--old`：原数据集名称（必填）。
-- `--new`：新数据集名称（必填）。
-- `--db`：可选，SQLite 数据库文件路径，默认 `file_dedup.db`。
+### 2.2 比对查看 (Compare)
+用于人工确认去重结果是否准确。
 
-### dedupe
-在指定数据集内对某个目录（含子目录）进行图片去重。
+1. **加载报告**：
+   - 点击 **浏览...** 选择 `_重复` 目录下的 `重复报告_xxx.txt` 文件。
+   - 点击 **加载报告**。
+2. **查看列表**：
+   - 左侧列表显示所有被判定为重复的图片对。
+   - 点击列表项，右侧会自动显示 **基准图片**（保留的）和 **重复图片**（已剪切的）的预览图，方便对比。
 
-```bash
-python dedup_images.py dedupe --dataset <数据集名称> --path <目录路径> [--threshold <阈值>] [--hash-size <尺寸>] [--workers <并发数>] [--db <数据库文件路径>]
-```
-- `--dataset`：数据集名称（必填）。
-- `--path`：需要去重的文件夹路径（必填，建议使用引号包裹）。
-- `--threshold`：dhash 汉明距离阈值，默认 `0`。值越小判定越严格。
-- `--hash-size`：dhash 的尺寸，默认 `8`（生成 64 位哈希）。
-- `--workers`：并发线程数，默认未指定时为 `CPU × 2`。
-- `--db`：可选，SQLite 数据库文件路径，默认 `file_dedup.db`。
+### 2.3 撤销操作 (Undo)
+如果发现误删或参数设置不当，可以一键回滚。
 
+1. 点击 **执行撤销 (Undo Last)** 按钮。
+2. 程序会自动：
+   - 将最后一次操作中移动的所有文件（包括重复和损坏文件）恢复到原位置。
+   - 删除数据库中对应的新增记录。
+   - 清理操作日志。
 
-## 运行效果与目录结构
-- 脚本会递归扫描 `--path` 下的图片文件。
-- 非重复图片会登记到数据库，并作为后续判重的基准。
-- 判定为重复的图片会被剪切到同级目录的 `_重复` 文件夹中，保留原有子目录结构。
-  - 例如：`D:\\images\\event` 的重复文件会被剪切到 `D:\\images\\event_重复`。
-- 仅在存在重复时生成 `_重复` 目录下的 `重复报告_YYYYMMDD_HHMMSS.txt`，记录每一对重复的全路径与距离；若无重复则不生成报告。
+*注意：仅支持撤销最近一次的操作。*
 
-## 判重策略说明
-- 使用 `dhash` 对图片生成哈希，随后用汉明距离衡量相似度：
-  - 汉明距离 ≤ 阈值：判定为重复并剪切。
-  - 汉明距离 > 阈值：登记为唯一图片。
-- 阈值建议：
-  - 5–10：适合尺寸缩放、轻度压缩造成的小差异。
-  - 更严格可降低到 3–5；更宽松可提高到 10–15。
+---
 
-## 数据库文件
-- 默认位于项目根目录：`file_dedup.db`，可通过 `--db` 覆盖。
-- 表结构在脚本启动时自动创建：
-  - `datasets`：数据集表，按名称隔离。
-  - `images`：图片表，记录图片路径与 dhash。
+## 3. 高级说明 (开发者)
 
-## 常见问题
-- 报错 `Pillow未安装`：请先运行 `pip install Pillow`。
-- Windows 路径建议使用引号：`"C:\\路径\\到\\目录"`。
-- 若目录或文件名包含中文，脚本会正常处理。
+本项目底层依赖以下 Python 脚本，也可以单独作为命令行工具使用：
 
-## 示例
-```bash
-# 指定数据库位置
-python dedup_images.py dedupe --dataset 旅行 --path "D:\\photos" --db "D:\\db\\file_dedup.db"
+- **`dedup_images.py`**：核心逻辑脚本。
+  - 支持 `create-dataset`, `dedupe`, `undo` 等子命令。
+  - 示例：`python dedup_images.py dedupe --dataset test --path ./images`
+- **`gui_app.py`**：图形界面入口，封装了对 `dedup_images.py` 的调用。
 
-# 调整阈值与哈希尺寸
-python dedup_images.py dedupe --dataset 相册2024 --path "C:\\Users\\EDY\\Pictures" --threshold 2
-```
-
-## compare_copy.py（重复报告复制比对样本）
-- 作用：解析 `_重复` 目录下的 `重复报告_YYYYMMDD_HHMMSS.txt`，将“基准文件”和“剪切后的重复文件”复制到一个时间戳目录，便于人工比对。
-- 用法：
-  ```bash
-  # 自动选择最新的重复报告（从指定目录中匹配 重复报告_*.txt）
-  python compare_copy.py --report-dir "E:\\华擘\\玄戒1114_重复" --out "E:\\华擘\\比对样本集合"
-
-  # 或明确指定报告文件
-  python compare_copy.py --report "E:\\华擘\\玄戒1114_重复\\重复报告_20251117_173838.txt" --out "E:\\华擘\\比对样本集合"
-  ```
-- 参数：
-  - `--report`：重复报告文件路径；不指定则从 `--report-dir` 中选择最新。
-  - `--report-dir`：当未指定 `--report` 时生效，默认当前目录。
-  - `--out`：复制输出根目录（必填），脚本会在其下创建 `比对样本_YYYYMMDD_HHMMSS`。
-  - `--flat`：不创建 `pair_XXXX` 子目录，所有文件直接复制到运行目录。
-  - `--limit`：最多处理的记录数。
-- 细节：
-  - 每条记录复制成一对文件：`基准_<文件名>` 与 `重复_<文件名>`。
-  - 文件夹命名包含距离；若 MD5 不一致则同时包含 MD5 前缀：
-    - MD5 不一致：`md5_<基准MD5前8>_<重复MD5前8>__distance_<距离>__pair_XXXX`
-    - MD5 一致：`distance_<距离>__pair_XXXX`
-
-## restore.py（从 _重复/_损坏 回流到目标目录）
-- 作用：将 `_重复` 和 `_损坏` 目录中的文件按原相对结构移动回到指定目标目录，用于恢复。
-- 用法：
-  ```bash
-  # 将多个源目录中的文件移动回目标目录（默认跳过已存在）
-  python restore.py --target "E:\\华擘\\玄戒1114" --sources "E:\\华擘\\玄戒1114_重复" "E:\\华擘\\玄戒1114_损坏" --mode skip
-
-  # 覆盖已存在的同名文件
-  python restore.py --target "E:\\华擘\\玄戒1114" --sources "E:\\华擘\\玄戒1114_重复" --mode overwrite
-  ```
-- 参数：
-  - `--target`：目标根目录（默认 `玄戒1114`）。
-  - `--sources`：一个或多个源目录（默认 `玄戒1114_重复`、`玄戒1114_损坏`）。
-  - `--mode`：冲突处理策略，`skip`（跳过）或 `overwrite`（覆盖），默认 `skip`。
-  - `--workers`：并发线程数，默认未指定时为 `CPU × 2`。
-- 日志：脚本会生成时间戳日志文件，并在控制台与文件记录创建子目录、移动成功/跳过/失败等信息。
-- 仅在存在损坏文件时生成 `_损坏` 目录下的 `损坏报告_YYYYMMDD_HHMMSS.txt`，记录剪切原因与目标路径；若无损坏则不生成报告。
+### 数据库
+- 默认在运行目录下生成 `file_dedup.db`。
+- 包含表：`datasets` (数据集), `images` (图片索引), `executions` (操作记录), `file_moves` (文件移动记录)。
