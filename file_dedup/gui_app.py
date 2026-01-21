@@ -398,7 +398,13 @@ class FileDedupApp:
         if f:
             var.set(f)
     
-if __name__ == "__main__":
+    if __name__ == "__main__":
     root = tk.Tk()
     app = FileDedupApp(root)
+    
+    # Copyright Footer
+    footer_frame = ttk.Frame(root)
+    footer_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=2)
+    ttk.Label(footer_frame, text="© 2026 热热数据 All Rights Reserved", font=("Arial", 8), foreground="gray").pack()
+    
     root.mainloop()
