@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>视频抽帧工具 - 使用说明</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: "微软雅黑", "Microsoft YaHei", Arial, sans-serif;
+            background: linear-gradient(135deg, #FFF8E1 0%, #FFE0B2 100%);
+            color: #5D4E75;
+            line-height: 1.8;
+            padding: 20px;
+        }
+        
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 15px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1);
+            overflow: hidden;
+        }
+        
+        .header {
+            background: linear-gradient(135deg, #FFB6C1 0%, #FF6B9D 100%);
+            color: #5D4E75;
+            padding: 40px 30px;
+            text-align: center;
+        }
+        
+        .header h1 {
+            font-size: 32px;
+            margin-bottom: 10px;
+            text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.1);
+        }
+        
+        .header p {
+            font-size: 16px;
+            opacity: 0.9;
+        }
+        
+        .content {
+            padding: 40px;
+        }
+        
+        .section {
+            margin-bottom: 40px;
+        }
+        
+        .section h2 {
+            color: #FF6B9D;
+            font-size: 24px;
+            margin-bottom: 20px;
+            padding-bottom: 10px;
+            border-bottom: 3px solid #FFB6C1;
+        }
+        
+        .section h3 {
+            color: #4ECDC4;
+            font-size: 20px;
+            margin: 25px 0 15px 0;
+        }
+        
+        .highlight {
+            background: #FFF8E1;
+            border-left: 4px solid #FFB347;
+            padding: 15px 20px;
+            margin: 20px 0;
+            border-radius: 5px;
+        }
+        
+        .highlight strong {
+            color: #FF6B9D;
+        }
+        
+        .step {
+            background: #F5F5F5;
+            padding: 20px;
+            margin: 15px 0;
+            border-radius: 10px;
+            border-left: 5px solid #4ECDC4;
+        }
+        
+        .step-number {
+            display: inline-block;
+            background: #4ECDC4;
+            color: white;
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            text-align: center;
+            line-height: 30px;
+            font-weight: bold;
+            margin-right: 10px;
+        }
+        
+        .feature-list {
+            list-style: none;
+            padding: 0;
+        }
+        
+        .feature-list li {
+            padding: 12px 0;
+            padding-left: 30px;
+            position: relative;
+        }
+        
+        .feature-list li:before {
+            content: "✨";
+            position: absolute;
+            left: 0;
+        }
+        
+        .faq-item {
+            background: #F9F9F9;
+            padding: 20px;
+            margin: 15px 0;
+            border-radius: 10px;
+            border: 2px solid #FFD4A3;
+        }
+        
+        .faq-question {
+            color: #FF6B9D;
+            font-weight: bold;
+            font-size: 18px;
+            margin-bottom: 10px;
+        }
+        
+        .faq-answer {
+            color: #5D4E75;
+            padding-left: 20px;
+        }
+        
+        .button-demo {
+            display: inline-block;
+            background: #4ECDC4;
+            color: white;
+            padding: 10px 20px;
+            border-radius: 5px;
+            font-weight: bold;
+            margin: 5px;
+        }
+        
+        .warning {
+            background: #FFE0B2;
+            border: 2px solid #FFB347;
+            padding: 15px;
+            border-radius: 8px;
+            margin: 20px 0;
+        }
+        
+        .success {
+            background: #C8E6C9;
+            border: 2px solid #4ECDC4;
+            padding: 15px;
+            border-radius: 8px;
+            margin: 20px 0;
+        }
+        
+        .code {
+            background: #F5F5F5;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-family: "Courier New", monospace;
+            color: #FF6B6B;
+        }
+        
+        .footer {
+            background: #FFB6C1;
+            padding: 20px;
+            text-align: center;
+            color: #5D4E75;
+            font-size: 14px;
+        }
+        
+        img {
+            max-width: 100%;
+            height: auto;
+            border-radius: 8px;
+            margin: 10px 0;
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 20px 0;
+        }
+        
+        table th, table td {
+            padding: 12px;
+            text-align: left;
+            border-bottom: 1px solid #FFD4A3;
+        }
+        
+        table th {
+            background: #FFB6C1;
+            color: #5D4E75;
+            font-weight: bold;
+        }
+        
+        table tr:hover {
+            background: #FFF8E1;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎬 视频抽帧工具 🎬</h1>
+            <p>简单易用的视频帧提取工具</p>
+        </div>
+        
+        <div class="content">
+            <div class="section">
+                <h2>📋 工具简介</h2>
+                <p>视频抽帧工具是一款专为热热数据用户设计的简单易用的视频帧提取工具。它可以帮助您从视频文件中提取单帧图片，支持多种视频格式，操作简单，界面友好。</p>
+            </div>
+            
+            <div class="section">
+                <h2>🚀 快速开始</h2>
+                
+                <div class="step">
+                    <span class="step-number">1</span>
+                    <strong>启动程序</strong>
+                    <p>双击运行 <span class="code">视频抽帧工具.exe</span> 文件</p>
+                </div>
+                
+                <div class="step">
+                    <span class="step-number">2</span>
+                    <strong>选择视频文件或文件夹</strong>
+                    <p>在 <span class="button-demo">📹 视频文件</span> 右侧的下拉框中选择处理模式：</p>
+                    <ul class="feature-list">
+                        <li><strong>文件模式（推荐）：</strong> 点击 <span class="button-demo">浏览</span> 按钮选择单个视频文件进行处理</li>
+                        <li><strong>文件夹模式：</strong> 点击 <span class="button-demo">浏览</span> 按钮选择包含视频文件的文件夹，程序会递归搜索并批量处理</li>
+                    </ul>
+                    <div class="success">
+                        <strong>💡 温馨提示：</strong> 为了获得最佳的提取准确性和更好的控制体验，我们建议优先使用<strong>单视频文件模式</strong>。文件夹模式适合批量处理，但单文件模式可以更精确地控制每个视频的提取参数。
+                    </div>
+                    <p>支持格式：MP4、AVI、MOV、MKV、FLV、WMV 等</p>
+                </div>
+                
+                <div class="step">
+                    <span class="step-number">3</span>
+                    <strong>选择保存目录</strong>
+                    <p><strong>单文件模式：</strong></p>
+                    <ul class="feature-list">
+                        <li>程序会自动在视频文件同目录下创建保存文件夹</li>
+                        <li>您也可以点击 <span class="button-demo">📁 保存目录</span> 旁边的 <span class="button-demo">浏览</span> 按钮选择其他位置</li>
+                    </ul>
+                    <p><strong>文件夹模式：</strong></p>
+                    <div class="warning">
+                        <strong>⚠️ 重要限制：</strong> 在文件夹模式下，<strong>保存目录不可手动指定</strong>。程序会为每个视频文件自动在其同目录下创建对应的保存文件夹，以确保批量处理的准确性和一致性。如果您需要自定义保存位置，请切换到单文件模式。
+                    </div>
+                </div>
+                
+                <div class="step">
+                    <span class="step-number">4</span>
+                    <strong>选择提取模式</strong>
+                    <p>有两种模式可选：</p>
+                    <ul class="feature-list">
+                        <li><strong>🎞️ 提取所有帧：</strong> 提取视频中的每一帧（适合需要完整帧序列的场景）</li>
+                        <li><strong>按帧率提取：</strong> 设置提取频率（例如：1帧，1秒 表示每秒提取1帧）</li>
+                    </ul>
+                </div>
+                
+                <div class="step">
+                    <span class="step-number">5</span>
+                    <strong>开始提取</strong>
+                    <p>点击 <span class="button-demo">✨ 开始提取 ✨</span> 按钮，等待处理完成</p>
+                    <p>处理过程中会显示进度条和状态信息</p>
+                </div>
+                
+                <div class="step">
+                    <span class="step-number">6</span>
+                    <strong>查看结果</strong>
+                    <p>处理完成后会显示：</p>
+                    <ul class="feature-list">
+                        <li>提取的帧数</li>
+                        <li>处理耗时</li>
+                        <li><strong>保存目录路径（加粗显示）</strong></li>
+                    </ul>
+                </div>
+            </div>
+            
+            <div class="section">
+                <h2>⚙️ 功能说明</h2>
+                
+                <h3>提取模式详解</h3>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>模式</th>
+                            <th>说明</th>
+                            <th>适用场景</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td><strong>提取所有帧</strong></td>
+                            <td>提取视频中的每一帧，不跳过任何帧</td>
+                            <td>需要完整帧序列、视频分析、逐帧检查</td>
+                        </tr>
+                        <tr>
+                            <td><strong>按帧率提取</strong></td>
+                            <td>根据设置的帧数和秒数间隔提取</td>
+                            <td>快速预览、减少存储空间、采样分析</td>
+                        </tr>
+                    </tbody>
+                </table>
+                
+                <h3>帧率设置说明</h3>
+                <ul class="feature-list">
+                    <li><strong>帧：</strong> 可选值：1帧 到 60帧</li>
+                    <li><strong>秒：</strong> 可选值：1秒 到 60秒</li>
+                    <li>例如：1帧，1秒 表示每秒提取1帧；2帧，1秒 表示每秒提取2帧</li>
+                    <li>例如：1帧，5秒 表示每5秒提取1帧</li>
+                </ul>
+                
+                <h3>单文件模式 vs 文件夹模式</h3>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>特性</th>
+                            <th>单文件模式</th>
+                            <th>文件夹模式</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td><strong>选择方式</strong></td>
+                            <td>选择单个视频文件</td>
+                            <td>选择包含视频的文件夹</td>
+                        </tr>
+                        <tr>
+                            <td><strong>保存目录</strong></td>
+                            <td>可手动指定或使用默认位置</td>
+                            <td><strong>仅自动生成</strong>，不可手动指定</td>
+                        </tr>
+                        <tr>
+                            <td><strong>处理方式</strong></td>
+                            <td>逐个处理，可精确控制</td>
+                            <td>批量递归处理所有视频</td>
+                        </tr>
+                        <tr>
+                            <td><strong>准确性</strong></td>
+                            <td>✅ 高（推荐）</td>
+                            <td>批量处理，适合大量视频</td>
+                        </tr>
+                        <tr>
+                            <td><strong>适用场景</strong></td>
+                            <td>精确提取、需要自定义参数</td>
+                            <td>批量处理、统一参数</td>
+                        </tr>
+                    </tbody>
+                </table>
+                
+                <div class="success">
+                    <strong>💡 使用建议：</strong> 对于需要精确控制提取参数或自定义保存位置的场景，我们<strong>强烈建议使用单文件模式</strong>。文件夹模式虽然可以批量处理，但为了确保每个视频都能得到最准确的提取结果，单文件模式提供了更好的灵活性和控制性。
+                </div>
+                
+                <h3>目录保护功能</h3>
+                <div class="warning">
+                    <strong>⚠️ 重要：</strong> 如果保存目录已存在且包含文件，程序会提示您更换目录，以防止数据混乱。请选择新的目录或清空现有目录后再试。
+                    <p style="margin-top: 10px;"><strong>文件夹模式特别说明：</strong> 在文件夹模式下，程序会检查所有视频对应的保存目录。如果任何一个目录已存在且非空，整个批量处理将被停止，以确保数据安全。</p>
+                </div>
+                
+                <h3>文件命名规则</h3>
+                <ul class="feature-list">
+                    <li>提取的图片文件名格式：<span class="code">视频名_序号.jpg</span></li>
+                    <li>例如：视频文件为 <span class="code">test.mp4</span>，则提取的图片为 <span class="code">test_1.jpg</span>、<span class="code">test_2.jpg</span> 等</li>
+                    <li>其中 <span class="code">test</span> 为视频文件名，后面的序号 <span class="code">1</span>、<span class="code">2</span> 为图片的序号按照顺序递增</li>
+                </ul>
+            </div>
+            
+            <div class="section">
+                <h2>❓ 常见问题</h2>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 单文件模式和文件夹模式有什么区别？</div>
+                    <div class="faq-answer">
+                        <p>A: 两种模式的主要区别：</p>
+                        <ul>
+                            <li><strong>单文件模式：</strong> 选择单个视频文件，可以手动指定保存目录，提供更精确的控制</li>
+                            <li><strong>文件夹模式：</strong> 选择包含视频的文件夹，程序自动递归搜索所有视频并批量处理，但<strong>保存目录不可手动指定</strong>，每个视频的保存目录会自动生成在其同目录下</li>
+                        </ul>
+                        <p><strong>建议：</strong> 为了获得最佳的提取准确性和灵活性，建议优先使用单文件模式。</p>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 提取的图片保存在哪里？</div>
+                    <div class="faq-answer">
+                        <p>A: 保存位置取决于选择的模式：</p>
+                        <ul>
+                            <li><strong>单文件模式：</strong> 默认保存在视频文件同目录下的文件夹中，文件夹名称与视频文件名相同。您也可以手动指定保存位置。</li>
+                            <li><strong>文件夹模式：</strong> 每个视频的图片保存在该视频文件同目录下的文件夹中，文件夹名称与视频文件名相同。<strong>注意：文件夹模式下无法手动指定保存目录。</strong></li>
+                        </ul>
+                        <p>例如：视频文件为 <span class="code">xxx/video.mp4</span>，则保存目录为 <span class="code">xxx/video</span></p>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 支持哪些视频格式？</div>
+                    <div class="faq-answer">
+                        <p>A: 支持常见的视频格式，包括但不限于：</p>
+                        <ul>
+                            <li>MP4、AVI、MOV、MKV、FLV、WMV</li>
+                            <li>以及其他常见视频格式</li>
+                        </ul>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 提取速度慢怎么办？</div>
+                    <div class="faq-answer">
+                        <p>A: 提取速度取决于以下因素：</p>
+                        <ul>
+                            <li>视频文件大小和分辨率</li>
+                            <li>提取模式（提取所有帧会比较慢）</li>
+                            <li>计算机性能</li>
+                        </ul>
+                        <p><strong>建议：</strong> 如果视频较大，建议使用"按帧率提取"模式，设置合适的帧率以减少提取时间。</p>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 提示"目录已存在"怎么办？</div>
+                    <div class="faq-answer">
+                        <p>A: 这是程序的安全保护功能。如果保存目录已存在且包含文件，程序会阻止提取操作以防止覆盖已有数据。</p>
+                        <p><strong>单文件模式解决方法：</strong></p>
+                        <ul>
+                            <li>选择一个新的保存目录</li>
+                            <li>或者删除现有目录中的文件后重试</li>
+                            <li>或者修改保存目录路径</li>
+                        </ul>
+                        <p><strong>文件夹模式特别说明：</strong> 在文件夹模式下，如果任何一个视频对应的保存目录已存在且非空，整个批量处理将被停止。您需要：</p>
+                        <ul>
+                            <li>检查并清空所有已存在的保存目录</li>
+                            <li>或者切换到单文件模式逐个处理</li>
+                        </ul>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 文件夹模式下为什么不能手动指定保存目录？</div>
+                    <div class="faq-answer">
+                        <p>A: 这是为了确保批量处理的准确性和一致性。在文件夹模式下：</p>
+                        <ul>
+                            <li>程序会递归搜索文件夹中的所有视频文件</li>
+                            <li>每个视频的保存目录自动生成在其同目录下，保持文件结构清晰</li>
+                            <li>避免不同视频的提取结果混淆</li>
+                            <li>确保批量处理的可靠性和可追溯性</li>
+                        </ul>
+                        <p><strong>如果需要自定义保存位置：</strong> 请使用单文件模式，这样可以更灵活地控制每个视频的保存位置。</p>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 杀毒软件报毒怎么办？</div>
+                    <div class="faq-answer">
+                        <p>A: 这是正常现象。PyInstaller打包的程序可能被某些杀毒软件误报为病毒。</p>
+                        <p><strong>解决方法：</strong> 将程序添加到杀毒软件的白名单中即可正常使用。</p>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 提取完成后如何查看图片？</div>
+                    <div class="faq-answer">
+                        <p>A: 提取完成后，程序会显示保存目录路径（加粗显示）。您可以：</p>
+                        <ul>
+                            <li>复制路径到文件资源管理器打开</li>
+                            <li>或者直接点击状态栏中的路径（如果支持）</li>
+                            <li>图片文件按帧序号命名，方便查看和排序</li>
+                        </ul>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 软件授权过期怎么办？</div>
+                    <div class="faq-answer">
+                        <p>A: 软件具有授权期限限制。如果授权已过期，程序会显示"软件许可已过期，请联系管理员"的提示。</p>
+                        <p><strong>解决方法：</strong> 请联系管理员获取新的授权或更新软件版本。</p>
+                    </div>
+                </div>
+                
+                <div class="faq-item">
+                    <div class="faq-question">Q: 提示"未检测到FFmpeg"或"FFmpeg版本不匹配"怎么办？</div>
+                    <div class="faq-answer">
+                        <p>A: 如果程序提示缺少FFmpeg或版本不匹配，您需要自行下载并配置FFmpeg：</p>
+                        <p><strong>下载步骤：</strong></p>
+                        <ol>
+                            <li>访问FFmpeg官网下载页面：<a href="https://www.gyan.dev/ffmpeg/builds/" target="_blank">https://www.gyan.dev/ffmpeg/builds/</a></li>
+                            <li>下载 <span class="code">ffmpeg-release-essentials.zip</span> 版本（推荐）</li>
+                            <li>解压下载的压缩包</li>
+                            <li>找到 <span class="code">bin</span> 文件夹中的 <span class="code">ffmpeg.exe</span> 文件</li>
+                            <li>将 <span class="code">ffmpeg.exe</span> 复制到程序（视频抽帧工具.exe）的同目录下</li>
+                            <li>重新启动程序即可</li>
+                        </ol>
+                        <div class="warning">
+                            <strong>⚠️ 注意：</strong> 请确保下载的FFmpeg版本与您的系统架构匹配（32位或64位），并且文件名必须为 <span class="code">ffmpeg.exe</span>。
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="section">
+                <h2>💡 使用技巧</h2>
+                
+                <ul class="feature-list">
+                    <li><strong>模式选择：</strong> 优先使用单文件模式以获得最佳准确性和控制性；文件夹模式适合需要批量处理且参数统一的场景</li>
+                    <li><strong>快速预览：</strong> 使用"按帧率提取"模式，设置1帧，5秒，可以快速预览视频内容</li>
+                    <li><strong>完整提取：</strong> 需要完整帧序列时，勾选"提取所有帧"选项</li>
+                    <li><strong>批量处理：</strong> 文件夹模式可以一次性处理多个视频，但建议先测试单个视频确保参数正确</li>
+                    <li><strong>目录管理：</strong> 每次提取会自动创建以视频文件名命名的子文件夹，方便管理</li>
+                    <li><strong>保存位置：</strong> 单文件模式可自定义保存位置；文件夹模式下保存目录自动生成，不可手动指定</li>
+                    <li><strong>性能优化：</strong> 对于大视频文件，建议使用较低的帧率设置以提高处理速度</li>
+                    <li><strong>授权监控：</strong> 界面右上角会显示授权剩余时间，请注意及时续期</li>
+                </ul>
+            </div>
+            
+            <div class="section">
+                <h2>🎨 界面说明</h2>
+                
+                <h3>主要区域</h3>
+                <ul class="feature-list">
+                    <li><strong>标题栏：</strong> 显示工具名称和授权剩余时间</li>
+                    <li><strong>视频文件选择：</strong> 选择要处理的视频文件或文件夹，右侧下拉框可选择"文件"或"文件夹"模式</li>
+                    <li><strong>保存目录选择：</strong> 单文件模式下可选择或查看保存目录；文件夹模式下显示为禁用状态（自动生成）</li>
+                    <li><strong>抽帧设置：</strong> 选择提取模式和设置参数</li>
+                    <li><strong>进度条：</strong> 显示处理进度</li>
+                    <li><strong>状态信息：</strong> 显示当前状态和结果信息</li>
+                    <li><strong>开始按钮：</strong> 开始提取操作</li>
+                </ul>
+                
+                <h3>状态提示</h3>
+                <ul class="feature-list">
+                    <li><strong>✨ 准备就绪 ✨：</strong> 程序已就绪，可以开始操作</li>
+                    <li><strong>正在提取帧，请稍候...：</strong> 正在处理中</li>
+                    <li><strong>提取完成！共提取 X 帧，耗时 X 秒：</strong> 单文件模式处理成功</li>
+                    <li><strong>已处理完毕，请查看：</strong> 文件夹模式批量处理完成</li>
+                    <li><strong>解压图像已经保存在[路径]了。：</strong> 单文件模式显示保存位置（路径加粗）</li>
+                    <li><strong>文件夹模式视频抽帧不支持手动指定目录，请切换到单文件抽帧模式：</strong> 文件夹模式下尝试手动指定保存目录时的提示</li>
+                    <li><strong>提取失败：</strong> 出现错误时的提示</li>
+                    <li><strong>授权剩余 X天 HH:MM:SS：</strong> 显示授权剩余时间</li>
+                    <li><strong>授权已过期：</strong> 授权过期时的提示</li>
+                </ul>
+            </div>
+            
+            <div class="section">
+                <h2>⚠️ 注意事项</h2>
+                
+                <div class="warning">
+                    <ul>
+                        <li><strong>模式选择：</strong> 为了获得最佳的提取准确性和控制性，建议优先使用单文件模式。文件夹模式适合批量处理，但保存目录不可手动指定</li>
+                        <li><strong>文件夹模式限制：</strong> 在文件夹模式下，保存目录由程序自动生成，不可手动指定。如果任何视频对应的保存目录已存在且非空，整个批量处理将被停止</li>
+                        <li>提取大量帧会占用较多磁盘空间，请确保有足够的存储空间</li>
+                        <li>处理大视频文件时可能需要较长时间，请耐心等待</li>
+                        <li>如果保存目录已存在且包含文件，程序会阻止提取操作</li>
+                        <li>建议在处理前关闭其他占用资源的程序以提高处理速度</li>
+                        <li>请注意软件授权期限，过期后将无法使用</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <div class="section">
+                <h2>📞 技术支持</h2>
+                <p>如果您在使用过程中遇到问题，请联系我们：</p>
+                <ul class="feature-list">
+                    <li>查看本使用说明文档</li>
+                    <li>检查常见问题部分</li>
+                    <li>确认视频文件格式是否支持</li>
+                    <li>检查磁盘空间是否充足</li>
+                    <li>确认软件授权是否有效</li>
+                </ul>
+            </div>
+        </div>
+        
+        <div class="footer">
+            <p>🎬 视频抽帧工具 - 让视频帧提取变得简单！</p>
+            <p>版本：2.0 | 最后更新：20251224</p>
+            <p style="margin-top: 10px; font-size: 12px;">✨ 新增文件夹批量处理模式 | 💡 建议优先使用单文件模式以获得最佳准确性</p>
+        </div>
+    </div>
+</body>
+</html>

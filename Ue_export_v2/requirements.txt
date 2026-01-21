@@ -1,0 +1,23 @@
+# UE项目数据工具 - Python依赖包列表
+# 安装方式: pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+# 异步HTTP和文件操作
+aiofiles>=23.2.1
+aiohttp>=3.9.0
+
+# Dataweave工具包（需要从私有仓库安装）
+# 安装命令: pip install dataweave-tool --upgrade --index-url https://nexus.enableai.cn/repository/pypi-host/simple --extra-index-url https://pypi.tuna.tsinghua.edu.cn/simple
+dataweave-tool
+
+# 日志库
+loguru>=0.7.2
+
+# 重试库
+tenacity>=8.2.3
+
+# 进度条显示
+tqdm>=4.66.0
+
+# Excel文件处理
+pandas>=2.1.0
+openpyxl>=3.1.2
