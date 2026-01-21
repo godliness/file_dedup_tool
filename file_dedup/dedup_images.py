@@ -46,16 +46,48 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             hash TEXT NOT NULL,
             size INTEGER,
             modified_at INTEGER,
+            execution_id TEXT,
             UNIQUE(dataset_id, path),
+            FOREIGN KEY(dataset_id) REFERENCES datasets(id) ON DELETE CASCADE
+        )
+        """
+    )
+    # Attempt to add execution_id column if it doesn't exist (for migration)
+    try:
+        conn.execute("ALTER TABLE images ADD COLUMN execution_id TEXT")
+    except Exception:
+        pass
+
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_images_dataset_hash ON images(dataset_id, hash)
+        """
+    )
+    
+    # New tables for Undo
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS executions (
+            id TEXT PRIMARY KEY,
+            dataset_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
             FOREIGN KEY(dataset_id) REFERENCES datasets(id) ON DELETE CASCADE
         )
         """
     )
     conn.execute(
         """
-        CREATE INDEX IF NOT EXISTS idx_images_dataset_hash ON images(dataset_id, hash)
+        CREATE TABLE IF NOT EXISTS file_moves (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            execution_id TEXT NOT NULL,
+            src_path TEXT NOT NULL,
+            dst_path TEXT NOT NULL,
+            move_type TEXT NOT NULL,
+            FOREIGN KEY(execution_id) REFERENCES executions(id) ON DELETE CASCADE
+        )
         """
     )
+    
     conn.commit()
     logger.debug("数据库结构已确保")
 
@@ -215,6 +247,63 @@ def move_damaged(src_root: str, bad_root: str, file_path: str, reason: str) -> s
     return dst
 
 
+import json
+
+def undo_last_operation(conn: sqlite3.Connection) -> None:
+    # 1. Find last execution
+    try:
+        cur = conn.execute("SELECT id, created_at FROM executions ORDER BY created_at DESC LIMIT 1")
+        row = cur.fetchone()
+        if not row:
+            logger.warning("未找到可撤销的操作记录")
+            return
+        last_exec_id = row[0]
+        logger.info(f"开始撤销最后一次操作: ID={last_exec_id}")
+    except Exception as e:
+        logger.error(f"查询操作记录失败: {e}")
+        return
+
+    # 2. Restore files from file_moves
+    try:
+        cur = conn.execute("SELECT src_path, dst_path FROM file_moves WHERE execution_id = ?", (last_exec_id,))
+        moves = cur.fetchall()
+        restored_count = 0
+        for src, dst in moves:
+            if os.path.exists(dst):
+                try:
+                    ensure_dir(os.path.dirname(src))
+                    if os.path.exists(src):
+                        logger.warning(f"原位置已有文件，跳过恢复: {src}")
+                    else:
+                        shutil.move(dst, src)
+                        logger.info(f"已恢复文件: {dst} -> {src}")
+                        restored_count += 1
+                except Exception as e:
+                    logger.error(f"恢复文件失败: {dst} -> {src} 错误: {e}")
+            else:
+                logger.warning(f"备份文件不存在，无法恢复: {dst}")
+    except Exception as e:
+        logger.error(f"查询移动记录失败: {e}")
+
+    # 3. Delete inserted images
+    try:
+        cur = conn.execute("DELETE FROM images WHERE execution_id = ?", (last_exec_id,))
+        deleted_count = cur.rowcount
+        logger.info(f"已从数据库清理 {deleted_count} 条新增记录")
+    except Exception as e:
+        logger.error(f"清理数据库记录失败: {e}")
+
+    # 4. Cleanup execution record and file_moves
+    try:
+        conn.execute("DELETE FROM file_moves WHERE execution_id = ?", (last_exec_id,))
+        conn.execute("DELETE FROM executions WHERE id = ?", (last_exec_id,))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"清理操作日志失败: {e}")
+    
+    logger.info(f"撤销完成: 恢复文件 {restored_count} 个，清理记录 {deleted_count} 条")
+
+
 def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, threshold: int, hash_size: int, workers: Optional[int] = None) -> Tuple[int, int, List[Tuple[str, str, int]]]:
     dataset_id = get_or_create_dataset(conn, dataset_name)
     ensure_schema(conn)
@@ -235,8 +324,29 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
     dam_logger = logging.getLogger("dedup.damage")
     dup_report_path = os.path.join(dup_root, f"重复报告_{RUN_TS}.txt")
     bad_report_path = os.path.join(bad_root, f"损坏报告_{RUN_TS}.txt")
+    
+    undo_log_path = os.path.join(dup_root, f"undo_log_{RUN_TS}.json") # Kept for compatibility but not primary
+    
+    # Record Execution
+    try:
+        conn.execute("INSERT INTO executions(id, dataset_id, created_at) VALUES(?, ?, ?)", (RUN_TS, dataset_id, int(time.time())))
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"记录执行批次失败: {e}")
+
     rep_handler_added = False
     dam_handler_added = False
+    
+    # Initialize Report Logger early
+    if not rep_handler_added:
+        fh1 = logging.FileHandler(dup_report_path, mode="a", encoding="utf-8")
+        fh1.setLevel(logging.INFO)
+        fh1.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        rep_logger.addHandler(fh1)
+        rep_logger.propagate = False
+        rep_logger.info(f"数据集={dataset_name} 扫描目录={src_root} 阈值={threshold} dhash尺寸={hash_size} 总文件数={len(files)}")
+        rep_handler_added = True
+
     inserted = 0
     moved = 0
     damaged = 0
@@ -247,6 +357,29 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
     step = max(1, total_files // 100) if total_files > 0 else 1
     last_print = time.time()
     logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files) if total_files else 100}%)")
+    
+    # Helper to insert and get ID
+    def _insert_and_get_id(dataset_id, path, hash_val):
+        try:
+            stat = os.stat(path)
+            cur = conn.execute(
+                "INSERT INTO images(dataset_id, path, hash, size, modified_at, execution_id) VALUES(?, ?, ?, ?, ?, ?)",
+                (dataset_id, path, format(hash_val, "x"), stat.st_size, int(stat.st_mtime), RUN_TS),
+            )
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+             # Already exists (should be rare given logic)
+            return None
+        except Exception:
+            try:
+                cur = conn.execute(
+                    "INSERT INTO images(dataset_id, path, hash, execution_id) VALUES(?, ?, ?, ?)",
+                    (dataset_id, path, format(hash_val, "x"), RUN_TS),
+                )
+                return cur.lastrowid
+            except Exception:
+                return None
+
     if to_process:
         zero_files: List[str] = []
         to_hash: List[str] = []
@@ -271,6 +404,13 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
             for f0, dst_bad0 in results:
                 damaged += 1
                 processed += 1
+                # Log damage move to DB
+                try:
+                    conn.execute("INSERT INTO file_moves(execution_id, src_path, dst_path, move_type) VALUES(?, ?, ?, ?)", (RUN_TS, f0, dst_bad0, "damaged"))
+                except Exception:
+                    pass
+                dam_logger.info(f"[OP_LOG] {{'type': 'move', 'src': '{f0}', 'dst': '{dst_bad0}'}}")
+
                 if processed % step == 0 or processed == total_files or (time.time() - last_print) >= 5:
                     last_print = time.time()
                     logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files)}%)")
@@ -303,20 +443,21 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
                                 best_path = ep
                     is_dup = best_dist is not None and best_dist <= threshold
                     if is_dup:
-                        if not rep_handler_added:
-                            fh1 = logging.FileHandler(dup_report_path, mode="a", encoding="utf-8")
-                            fh1.setLevel(logging.INFO)
-                            fh1.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-                            rep_logger.addHandler(fh1)
-                            rep_logger.propagate = False
-                            rep_logger.info(f"数据集={dataset_name} 扫描目录={src_root} 阈值={threshold} dhash尺寸={hash_size} 总文件数={len(files)}")
-                            rep_handler_added = True
                         dst = move_duplicate(src_root, dup_root, f, best_dist if best_dist is not None else -1, best_path)
                         moved += 1
                         details.append((f, dst, best_dist if best_dist is not None else -1))
-                        
+                        # Log move to DB
+                        try:
+                            conn.execute("INSERT INTO file_moves(execution_id, src_path, dst_path, move_type) VALUES(?, ?, ?, ?)", (RUN_TS, f, dst, "duplicate"))
+                        except Exception:
+                            pass
+                        # Log move to report
+                        rep_logger.info(f"[OP_LOG] {{'type': 'move', 'src': '{f}', 'dst': '{dst}'}}")
                     else:
-                        insert_image(conn, dataset_id, f, hv)
+                        new_id = _insert_and_get_id(dataset_id, f, hv)
+                        if new_id:
+                            # Log insert to report
+                            rep_logger.info(f"[OP_LOG] {{'type': 'insert', 'id': {new_id}}}")
                         existing_paths.add(f)
                         existing_hashes.append(hv)
                         existing.append((f, hv))
@@ -338,8 +479,16 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
                         results2 = list(mex2.map(lambda p: (p, move_damaged(src_root, bad_root, p, "无法识别图片")), bad_hash_files))
                     for f2, dst_bad2 in results2:
                         damaged += 1
+                        # Log damage move to DB
+                        try:
+                            conn.execute("INSERT INTO file_moves(execution_id, src_path, dst_path, move_type) VALUES(?, ?, ?, ?)", (RUN_TS, f2, dst_bad2, "damaged"))
+                        except Exception:
+                            pass
+                        # Log damage move
+                        dam_logger.info(f"[OP_LOG] {{'type': 'move', 'src': '{f2}', 'dst': '{dst_bad2}'}}")
                         
     conn.commit()
+    
     if total_files:
         logger.info(f"处理进度: {total_files}/{total_files} (100%)")
     logger.info(f"去重完成 新增唯一={inserted} 剪切重复={moved} 损坏剪切={damaged}")
@@ -433,6 +582,8 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--threshold", type=int, default=80, help="dhash汉明距离阈值")
     d.add_argument("--hash-size", type=int, default=32, help="dhash尺寸")
     d.add_argument("--workers", type=int, help="并发线程数，不指定则为CPU×2")
+    u = sub.add_parser("undo", help="撤销上一步去重操作 (基于数据库记录)")
+    # u.add_argument("--undo-file", required=True, help="撤销依据文件（去重报告或损坏报告.txt）") # No longer needed
     return p
 
 
@@ -549,6 +700,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             print(f"剪切重复图片: {moved}")
             for src, dst, dist in details[:50]:
                 print(f"重复: {src} -> {dst} 距离={dist}")
+            return
+        if args.cmd == "undo":
+            undo_last_operation(conn)
+            print("撤销操作已执行")
             return
     except KeyboardInterrupt:
         STOP_EVENT.set()

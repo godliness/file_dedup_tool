@@ -1,0 +1,404 @@
+import tkinter as tk
+from tkinter import ttk, filedialog, scrolledtext, messagebox
+import sys
+import os
+import threading
+import queue
+import logging
+import time
+import re
+
+# Import the main script
+import dedup_images
+
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = None
+    ImageTk = None
+
+class TextHandler(logging.Handler):
+    def __init__(self, log_queue):
+        super().__init__()
+        self.log_queue = log_queue
+
+    def emit(self, record):
+        # Only emit message part, skip levelname and asctime for cleaner UI
+        msg = record.getMessage()
+        self.log_queue.put(msg)
+
+class RedirectText:
+    def __init__(self, log_queue):
+        self.log_queue = log_queue
+
+    def write(self, string):
+        if string.strip():
+            self.log_queue.put(string)
+    
+    def flush(self):
+        pass
+
+class FileDedupApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("图片去重工具箱")
+        self.root.geometry("1000x700")
+
+        self.log_queue = queue.Queue()
+        
+        # Setup Logging
+        self.setup_logging()
+
+        # Create Notebook (Tabs)
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        # Tab 1: Dataset & Deduplication
+        self.tab_dedup = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_dedup, text="去重管理")
+        self.create_dedup_tab()
+
+        # Tab 2: View Duplicates (Compare)
+        self.tab_compare = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_compare, text="比对查看")
+        self.create_compare_tab()
+
+        # Tab 3: Undo
+        self.tab_undo = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_undo, text="撤销操作")
+        self.create_undo_tab()
+
+        # Log Window
+        self.create_log_window()
+
+        # Start polling log queue
+        self.root.after(100, self.poll_log_queue)
+
+    def setup_logging(self):
+        # Configure root logger to output to our queue
+        logger = logging.getLogger()
+        logger.setLevel(logging.INFO)
+        
+        # Remove existing handlers to avoid duplicates
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+            
+        handler = TextHandler(self.log_queue)
+        # Formatter is not strictly needed as we only take message, but good practice
+        formatter = logging.Formatter('%(message)s')
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+
+        # Also redirect stdout/stderr
+        sys.stdout = RedirectText(self.log_queue)
+        sys.stderr = RedirectText(self.log_queue)
+
+    def create_log_window(self):
+        frame = ttk.LabelFrame(self.root, text="日志输出")
+        frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        self.log_text = scrolledtext.ScrolledText(frame, height=10, state='disabled')
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+
+    def poll_log_queue(self):
+        try:
+            while True:
+                msg = self.log_queue.get_nowait()
+                self.log_text.configure(state='normal')
+                self.log_text.insert(tk.END, msg + "\n")
+                self.log_text.see(tk.END)
+                self.log_text.configure(state='disabled')
+        except queue.Empty:
+            pass
+        self.root.after(100, self.poll_log_queue)
+
+    def run_in_thread(self, target, *args):
+        t = threading.Thread(target=target, args=args)
+        t.start()
+
+    # --- Dedup Tab ---
+    def create_dedup_tab(self):
+        frame = ttk.Frame(self.tab_dedup)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # Dataset Operations
+        ds_frame = ttk.LabelFrame(frame, text="数据集操作")
+        ds_frame.pack(fill=tk.X, pady=5)
+
+        ttk.Label(ds_frame, text="数据集名称:").grid(row=0, column=0, padx=5, pady=5)
+        self.ds_name_var = tk.StringVar()
+        ttk.Entry(ds_frame, textvariable=self.ds_name_var).grid(row=0, column=1, padx=5, pady=5)
+
+        btn_frame = ttk.Frame(ds_frame)
+        btn_frame.grid(row=0, column=2, padx=5, pady=5)
+        ttk.Button(btn_frame, text="创建", command=self.create_dataset).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btn_frame, text="删除", command=self.delete_dataset).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btn_frame, text="列出所有", command=self.list_datasets).pack(side=tk.LEFT, padx=2)
+
+        # Dedupe Operations
+        dd_frame = ttk.LabelFrame(frame, text="执行去重")
+        dd_frame.pack(fill=tk.X, pady=5)
+
+        ttk.Label(dd_frame, text="目标路径:").grid(row=0, column=0, padx=5, pady=5)
+        self.dedup_path_var = tk.StringVar()
+        ttk.Entry(dd_frame, textvariable=self.dedup_path_var, width=50).grid(row=0, column=1, padx=5, pady=5, columnspan=2)
+        ttk.Button(dd_frame, text="浏览...", command=lambda: self.browse_dir(self.dedup_path_var)).grid(row=0, column=3, padx=5, pady=5)
+
+        # Hash Size
+        ttk.Label(dd_frame, text="哈希位数 (Hash Size):").grid(row=1, column=0, padx=5, pady=5)
+        self.hash_size_var = tk.StringVar(value="8")
+        self.hash_combo = ttk.Combobox(dd_frame, textvariable=self.hash_size_var, values=["4", "8", "16", "32", "64"], state="readonly", width=10)
+        self.hash_combo.grid(row=1, column=1, padx=5, pady=5, sticky="w")
+        self.hash_combo.bind("<<ComboboxSelected>>", self.on_hash_change)
+
+        # Threshold Slider
+        ttk.Label(dd_frame, text="阈值 (Threshold):").grid(row=2, column=0, padx=5, pady=5)
+        self.threshold_var = tk.IntVar(value=5)
+        
+        slider_frame = ttk.Frame(dd_frame)
+        slider_frame.grid(row=2, column=1, columnspan=2, sticky="ew", padx=5)
+        
+        self.threshold_scale = ttk.Scale(slider_frame, from_=0, to=300, orient=tk.HORIZONTAL, variable=self.threshold_var, command=lambda v: self.threshold_label.config(text=str(int(float(v)))))
+        self.threshold_scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        
+        self.threshold_label = ttk.Label(slider_frame, text="5", width=4)
+        self.threshold_label.pack(side=tk.LEFT, padx=5)
+
+        # Threshold Hint Table
+        hint_text = (
+            "推荐配置参考:\n"
+            "Hash Size | 推荐阈值范围 | 对应比例\n"
+            "4 (16位)  | 1-3          | 6%-19%\n"
+            "8 (64位)  | 5-10         | 8%-16%\n"
+            "16 (256位)| 10-25        | 4%-10%\n"
+            "32 (1024位)| 20-80       | 2%-8%\n"
+            "64 (4096位)| 80-300      | 2%-7%"
+        )
+        ttk.Label(dd_frame, text=hint_text, justify=tk.LEFT, font=("Courier", 9)).grid(row=3, column=0, columnspan=4, padx=10, pady=5, sticky="w")
+
+        ttk.Button(dd_frame, text="开始去重", command=self.start_dedupe).grid(row=4, column=1, pady=10)
+
+    def on_hash_change(self, event):
+        val = self.hash_size_var.get()
+        # Recommended minimum thresholds based on hash size
+        defaults = {
+            "4": 1,
+            "8": 5,
+            "16": 10,
+            "32": 20,
+            "64": 80
+        }
+        if val in defaults:
+            new_thresh = defaults[val]
+            self.threshold_var.set(new_thresh)
+            self.threshold_label.config(text=str(new_thresh))
+
+    def create_dataset(self):
+        name = self.ds_name_var.get()
+        if not name:
+            messagebox.showwarning("提示", "请输入数据集名称")
+            return
+        self.run_in_thread(self._run_dedup_cmd, ["create-dataset", "--name", name])
+
+    def delete_dataset(self):
+        name = self.ds_name_var.get()
+        if not name:
+            messagebox.showwarning("提示", "请输入数据集名称")
+            return
+        if messagebox.askyesno("确认", f"确定要删除数据集 '{name}' 吗？"):
+            self.run_in_thread(self._run_dedup_cmd, ["delete-dataset", "--name", name])
+
+    def list_datasets(self):
+        self.run_in_thread(self._run_dedup_cmd, ["list-datasets"])
+
+    def start_dedupe(self):
+        name = self.ds_name_var.get()
+        path = self.dedup_path_var.get()
+        threshold = self.threshold_var.get()
+        
+        if not name:
+            messagebox.showwarning("提示", "请输入数据集名称")
+            return
+        if not path:
+            messagebox.showwarning("提示", "请选择目标路径")
+            return
+        
+        args = ["dedupe", "--dataset", name, "--path", path]
+        if threshold:
+            args.extend(["--threshold", str(threshold)])
+        
+        hash_size = self.hash_size_var.get()
+        if hash_size:
+            args.extend(["--hash-size", hash_size])
+        
+        self.run_in_thread(self._run_dedup_cmd, args)
+
+    def _run_dedup_cmd(self, argv):
+        try:
+            print(f"Executing: python dedup_images.py {' '.join(argv)}")
+            dedup_images.main(argv)
+            print("Done.")
+        except Exception as e:
+            print(f"Error: {e}")
+
+    # --- Compare Tab (Image Viewer) ---
+    def create_compare_tab(self):
+        frame = ttk.Frame(self.tab_compare)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # Top Bar: Load Report
+        top_frame = ttk.Frame(frame)
+        top_frame.pack(fill=tk.X, pady=5)
+        
+        ttk.Label(top_frame, text="选择重复报告文件:").pack(side=tk.LEFT, padx=5)
+        self.report_path_var = tk.StringVar()
+        ttk.Entry(top_frame, textvariable=self.report_path_var, width=50).pack(side=tk.LEFT, padx=5)
+        ttk.Button(top_frame, text="浏览...", command=lambda: self.browse_file(self.report_path_var)).pack(side=tk.LEFT, padx=5)
+        ttk.Button(top_frame, text="加载报告", command=self.load_report).pack(side=tk.LEFT, padx=5)
+
+        # Main Content: PanedWindow
+        paned = ttk.PanedWindow(frame, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True, pady=5)
+
+        # Left: List of pairs
+        left_frame = ttk.Frame(paned)
+        paned.add(left_frame, weight=1)
+        
+        columns = ("distance", "base", "duplicate")
+        self.tree = ttk.Treeview(left_frame, columns=columns, show="headings")
+        self.tree.heading("distance", text="距离")
+        self.tree.heading("base", text="基准图片")
+        self.tree.heading("duplicate", text="重复图片 (已剪切)")
+        self.tree.column("distance", width=50)
+        self.tree.column("base", width=150)
+        self.tree.column("duplicate", width=150)
+        
+        vsb = ttk.Scrollbar(left_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.tree.bind("<<TreeviewSelect>>", self.on_pair_select)
+
+        # Right: Image Preview
+        right_frame = ttk.Frame(paned)
+        paned.add(right_frame, weight=2)
+
+        self.img_frame_base = ttk.LabelFrame(right_frame, text="基准图片 (Base)")
+        self.img_frame_base.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
+        
+        self.lbl_img_base = ttk.Label(self.img_frame_base)
+        self.lbl_img_base.pack(fill=tk.BOTH, expand=True)
+
+        self.img_frame_dup = ttk.LabelFrame(right_frame, text="重复图片 (Duplicate)")
+        self.img_frame_dup.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
+        
+        self.lbl_img_dup = ttk.Label(self.img_frame_dup)
+        self.lbl_img_dup.pack(fill=tk.BOTH, expand=True)
+
+    def load_report(self):
+        path = self.report_path_var.get()
+        if not path or not os.path.exists(path):
+            messagebox.showwarning("提示", "报告文件不存在")
+            return
+        
+        self.tree.delete(*self.tree.get_children())
+        count = 0
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    # Parse line: ... 基准=A 剪切源=B 剪切目标=C 距离=D
+                    # Or simple format from log
+                    # Expected: "基准={base} 剪切源={file_path} 剪切目标={dst} 距离={dist}"
+                    # Use regex
+                    m = re.search(r"基准=(.*?) 剪切源=(.*?) 剪切目标=(.*?) 距离=(\d+)", line)
+                    if m:
+                        base = m.group(1)
+                        # src = m.group(2) # original path
+                        dst = m.group(3) # current path (in _重复)
+                        dist = m.group(4)
+                        self.tree.insert("", tk.END, values=(dist, base, dst))
+                        count += 1
+            print(f"Loaded {count} pairs from report.")
+        except Exception as e:
+            messagebox.showerror("错误", f"读取报告失败: {e}")
+
+    def on_pair_select(self, event):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        item = self.tree.item(sel[0])
+        vals = item['values']
+        if not vals:
+            return
+        
+        # vals: (dist, base, dst)
+        base_path = vals[1]
+        dup_path = vals[2]
+        
+        self.show_image(self.lbl_img_base, base_path, "基准")
+        self.show_image(self.lbl_img_dup, dup_path, "重复")
+
+    def show_image(self, label_widget, path, title_prefix):
+        if not path or not os.path.exists(path):
+            label_widget.config(image='', text=f"{title_prefix}\n文件不存在:\n{path}")
+            return
+        
+        if Image is None:
+            label_widget.config(text="Pillow库未安装，无法显示图片")
+            return
+
+        try:
+            pil_img = Image.open(path)
+            # Resize to fit reasonable area
+            w, h = pil_img.size
+            max_w, max_h = 400, 400
+            
+            scale = min(max_w/w, max_h/h, 1.0)
+            new_w, new_h = int(w * scale), int(h * scale)
+            
+            pil_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            tk_img = ImageTk.PhotoImage(pil_img)
+            
+            label_widget.config(image=tk_img, text=f"{title_prefix}\n{os.path.basename(path)}")
+            label_widget.image = tk_img # Keep reference
+        except Exception as e:
+            label_widget.config(image='', text=f"{title_prefix}\n无法加载图片:\n{e}")
+
+    # --- Undo Tab ---
+    def create_undo_tab(self):
+        frame = ttk.Frame(self.tab_undo)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        ttk.Label(frame, text="功能说明: 撤销最后一次去重操作，将文件恢复原位并清理数据库记录。").pack(pady=10)
+        tk.Label(frame, text="注意: 仅能撤销最近一次的操作 (基于数据库记录)。", fg="red").pack(pady=5)
+
+        # Removed file input UI as it is no longer needed
+        # self.undo_file_var = tk.StringVar()
+        
+        ttk.Button(frame, text="执行撤销 (Undo Last)", command=self.start_undo).pack(pady=20)
+
+    def start_undo(self):
+        if messagebox.askyesno("确认撤销", "确定要撤销最后一次去重操作吗？\n这将恢复移动的文件并删除新增的数据库记录。"):
+            self.run_in_thread(self._run_dedup_cmd, ["undo"])
+
+
+    # --- Helpers ---
+    def browse_dir(self, var):
+        d = filedialog.askdirectory()
+        if d:
+            var.set(d)
+
+    def browse_file(self, var, filetypes=None):
+        if filetypes:
+            f = filedialog.askopenfilename(filetypes=filetypes)
+        else:
+            f = filedialog.askopenfilename()
+        if f:
+            var.set(f)
+    
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = FileDedupApp(root)
+    root.mainloop()
