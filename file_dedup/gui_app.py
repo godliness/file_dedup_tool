@@ -364,9 +364,9 @@ class FileDedupApp:
         
         # Context Menu
         self.tree_menu = tk.Menu(self.root, tearoff=0)
-        self.tree_menu.add_command(label="复制基准路径", command=lambda: self.copy_tree_value("base"))
-        self.tree_menu.add_command(label="复制重复路径", command=lambda: self.copy_tree_value("duplicate"))
-        self.tree_menu.add_command(label="复制重复图片原路径", command=lambda: self.copy_tree_value("src_path"))
+        self.tree_menu.add_command(label="复制基准图片路径", command=lambda: self.copy_tree_value("base"))
+        self.tree_menu.add_command(label="复制原重复图片路径", command=lambda: self.copy_tree_value("src_path"))
+        self.tree_menu.add_command(label="复制重复图片路径", command=lambda: self.copy_tree_value("duplicate"))
         
         if sys.platform == "darwin":
             self.tree.bind("<Button-2>", self.show_tree_menu)
@@ -722,6 +722,6 @@ if __name__ == "__main__":
     # Copyright Footer
     footer_frame = ttk.Frame(root)
     footer_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=2)
-    ttk.Label(footer_frame, text="© 2026 热热数据 All Rights Reserved", font=("Arial", 8), foreground="gray").pack()
+    ttk.Label(footer_frame, text="© 2026 渡口与远山 All Rights Reserved", font=("Arial", 8), foreground="gray").pack()
     
     root.mainloop()
