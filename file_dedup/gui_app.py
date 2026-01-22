@@ -7,6 +7,7 @@ import queue
 import logging
 import time
 import re
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
@@ -60,6 +61,7 @@ class FileDedupApp:
         self.root = root
         self.root.title("图片去重工具箱")
         self.root.geometry("1000x700")
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         self.log_queue = queue.Queue()
         self.image_executor = ThreadPoolExecutor(max_workers=2)
@@ -115,8 +117,26 @@ class FileDedupApp:
         frame = ttk.LabelFrame(self.root, text="日志输出")
         frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
         
-        self.log_text = scrolledtext.ScrolledText(frame, height=10, state='disabled')
-        self.log_text.pack(fill=tk.BOTH, expand=True)
+        self.log_text = scrolledtext.ScrolledText(frame, height=10, state='disabled', wrap='none')
+        
+        # Add Horizontal Scrollbar
+        x_scroll = ttk.Scrollbar(frame, orient='horizontal', command=self.log_text.xview)
+        self.log_text.configure(xscrollcommand=x_scroll.set)
+        
+        self.log_text.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        x_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+        
+        # Context Menu for Log
+        self.log_menu = tk.Menu(self.root, tearoff=0)
+        self.log_menu.add_command(label="复制", command=self.copy_log_selection)
+        self.log_menu.add_command(label="全选", command=self.select_all_log)
+        self.log_menu.add_separator()
+        self.log_menu.add_command(label="清空", command=self.clear_log)
+        
+        if sys.platform == "darwin":
+            self.log_text.bind("<Button-2>", self.show_log_menu)
+        else:
+            self.log_text.bind("<Button-3>", self.show_log_menu)
 
     def poll_log_queue(self):
         try:
@@ -137,7 +157,17 @@ class FileDedupApp:
 
     def run_in_thread(self, target, *args):
         t = threading.Thread(target=target, args=args)
+        t.daemon = True
         t.start()
+
+    def on_closing(self):
+        # Signal stop to the worker
+        dedup_images.STOP_EVENT.set()
+        # Shutdown thread pool
+        self.image_executor.shutdown(wait=False)
+        self.root.destroy()
+        # Force exit to ensure no background processes linger
+        os._exit(0)
 
     # --- Dedup Tab ---
     def create_dedup_tab(self):
@@ -199,7 +229,8 @@ class FileDedupApp:
         )
         ttk.Label(dd_frame, text=hint_text, justify=tk.LEFT, font=("Courier", 9)).grid(row=3, column=0, columnspan=4, padx=10, pady=5, sticky="w")
 
-        ttk.Button(dd_frame, text="开始去重", command=self.start_dedupe).grid(row=4, column=1, pady=10)
+        ttk.Button(dd_frame, text="开始去重", command=self.start_dedupe).grid(row=4, column=1, pady=10, sticky="e")
+        ttk.Button(dd_frame, text="停止", command=self.stop_dedupe).grid(row=4, column=2, pady=10, sticky="w", padx=5)
 
     def on_hash_change(self, event):
         val = self.hash_size_var.get()
@@ -254,7 +285,14 @@ class FileDedupApp:
         if hash_size:
             args.extend(["--hash-size", hash_size])
         
+        # Reset stop event before starting
+        dedup_images.STOP_EVENT.clear()
         self.run_in_thread(self._run_dedup_cmd, args)
+
+    def stop_dedupe(self):
+        if messagebox.askyesno("确认", "确定要停止当前任务吗？"):
+            dedup_images.STOP_EVENT.set()
+            print("正在请求停止任务...")
 
     def _run_dedup_cmd(self, argv):
         try:
@@ -282,48 +320,164 @@ class FileDedupApp:
         # Withdraw Button
         ttk.Button(top_frame, text="撤销选中", command=self.withdraw_selected).pack(side=tk.LEFT, padx=5)
 
-        # Main Content: PanedWindow
-        paned = ttk.PanedWindow(frame, orient=tk.HORIZONTAL)
-        paned.pack(fill=tk.BOTH, expand=True, pady=5)
+        # Main Content: PanedWindow (Resizable)
+        # Enhance Sash visibility
+        style = ttk.Style()
+        style.configure("Compare.TPanedwindow", sashthickness=10, sashrelief="raised", background="#d9d9d9")
+        
+        self.compare_paned = ttk.PanedWindow(frame, orient=tk.HORIZONTAL, style="Compare.TPanedwindow")
+        self.compare_paned.pack(fill=tk.BOTH, expand=True, pady=5)
 
         # Left: List of pairs
-        left_frame = ttk.Frame(paned)
-        paned.add(left_frame, weight=1)
+        left_frame = ttk.Frame(self.compare_paned)
+        self.compare_paned.add(left_frame, weight=1)
         
-        columns = ("distance", "base", "duplicate", "src_path")
+        columns = ("distance", "base", "src_path", "duplicate")
         self.tree = ttk.Treeview(left_frame, columns=columns, show="headings")
-        self.tree.heading("distance", text="距离")
+        
+        # Add sorting command to distance column
+        self.tree.heading("distance", text="距离", command=lambda: self.sort_tree_column("distance", False))
         self.tree.heading("base", text="基准图片")
-        self.tree.heading("duplicate", text="重复图片 (已剪切)")
+        self.tree.heading("src_path", text="原重复图片 (已剪切)")
+        self.tree.heading("duplicate", text="重复图片")
+        
         # src_path is hidden (not showing heading) but stored
-        self.tree.column("distance", width=50)
-        self.tree.column("base", width=150)
-        self.tree.column("duplicate", width=150)
-        self.tree.column("src_path", width=0, stretch=False) # Hidden column
+        self.tree.column("distance", width=50, stretch=False)
+        self.tree.column("base", width=300, stretch=False)
+        self.tree.column("src_path", width=300, stretch=False)
+        self.tree.column("duplicate", width=300, stretch=False)
         
+        # Scrollbars
         vsb = ttk.Scrollbar(left_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
+        hsb = ttk.Scrollbar(left_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
         
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        # Grid layout
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        vsb.grid(row=0, column=1, sticky='ns')
+        hsb.grid(row=1, column=0, sticky='ew')
+        
+        left_frame.grid_rowconfigure(0, weight=1)
+        left_frame.grid_columnconfigure(0, weight=1)
 
         self.tree.bind("<<TreeviewSelect>>", self.on_pair_select)
-
-        # Right: Image Preview
-        right_frame = ttk.Frame(paned)
-        paned.add(right_frame, weight=2)
-
-        self.img_frame_base = ttk.LabelFrame(right_frame, text="基准图片 (Base)")
-        self.img_frame_base.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
         
-        self.lbl_img_base = ttk.Label(self.img_frame_base)
+        # Context Menu
+        self.tree_menu = tk.Menu(self.root, tearoff=0)
+        self.tree_menu.add_command(label="复制基准路径", command=lambda: self.copy_tree_value("base"))
+        self.tree_menu.add_command(label="复制重复路径", command=lambda: self.copy_tree_value("duplicate"))
+        self.tree_menu.add_command(label="复制重复图片原路径", command=lambda: self.copy_tree_value("src_path"))
+        
+        if sys.platform == "darwin":
+            self.tree.bind("<Button-2>", self.show_tree_menu)
+        else:
+            self.tree.bind("<Button-3>", self.show_tree_menu)
+
+        # Right: Image Preview Area with Scrollbars
+        right_frame = ttk.Frame(self.compare_paned)
+        self.compare_paned.add(right_frame, weight=1)
+
+        # Create canvas and scrollbars for image preview
+        self.img_canvas = tk.Canvas(right_frame)
+        self.img_vsb = ttk.Scrollbar(right_frame, orient="vertical", command=self.img_canvas.yview)
+        self.img_hsb = ttk.Scrollbar(right_frame, orient="horizontal", command=self.img_canvas.xview)
+        self.img_canvas.configure(yscrollcommand=self.img_vsb.set, xscrollcommand=self.img_hsb.set)
+
+        # Grid layout for canvas and scrollbars
+        self.img_canvas.grid(row=0, column=0, sticky="nsew")
+        self.img_vsb.grid(row=0, column=1, sticky="ns")
+        self.img_hsb.grid(row=1, column=0, sticky="ew")
+
+        # Configure grid weights
+        right_frame.grid_rowconfigure(0, weight=1)
+        right_frame.grid_columnconfigure(0, weight=1)
+
+        # Scrollable frame inside canvas
+        self.scrollable_img_frame = ttk.Frame(self.img_canvas)
+        
+        # Create window in canvas
+        self.canvas_window = self.img_canvas.create_window((0, 0), window=self.scrollable_img_frame, anchor="nw")
+
+        # Configure scroll region when frame changes size
+        def on_frame_configure(event):
+            self.img_canvas.configure(scrollregion=self.img_canvas.bbox("all"))
+        
+        self.scrollable_img_frame.bind("<Configure>", on_frame_configure)
+
+        # Mousewheel scrolling support
+        def _on_mousewheel(event):
+            if sys.platform == "darwin":
+                self.img_canvas.yview_scroll(int(-1 * (event.delta)), "units")
+            else:
+                self.img_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        def _on_linux_scroll_up(event):
+            self.img_canvas.yview_scroll(-1, "units")
+            
+        def _on_linux_scroll_down(event):
+            self.img_canvas.yview_scroll(1, "units")
+
+        def _bind_mousewheel(event):
+            if sys.platform == "linux":
+                self.img_canvas.bind_all("<Button-4>", _on_linux_scroll_up)
+                self.img_canvas.bind_all("<Button-5>", _on_linux_scroll_down)
+            else:
+                self.img_canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        def _unbind_mousewheel(event):
+            if sys.platform == "linux":
+                self.img_canvas.unbind_all("<Button-4>")
+                self.img_canvas.unbind_all("<Button-5>")
+            else:
+                self.img_canvas.unbind_all("<MouseWheel>")
+
+        # Bind enter/leave events to the canvas frame to enable/disable scrolling
+        self.img_canvas.bind("<Enter>", _bind_mousewheel)
+        self.img_canvas.bind("<Leave>", _unbind_mousewheel)
+
+        # Image Frames inside scrollable frame
+        self.img_frame_base = ttk.LabelFrame(self.scrollable_img_frame, text="基准图片 (Base)")
+        self.img_frame_base.pack(side=tk.LEFT, padx=10, pady=10, anchor="n")
+        
+        # Container with fixed size to prevent layout jump
+        self.container_base = tk.Frame(self.img_frame_base, width=400, height=400, bg="#f0f0f0")
+        self.container_base.pack_propagate(False)
+        self.container_base.pack()
+        
+        self.lbl_img_base = ttk.Label(self.container_base, text="等待选择...\n(No Image)", anchor="center")
         self.lbl_img_base.pack(fill=tk.BOTH, expand=True)
 
-        self.img_frame_dup = ttk.LabelFrame(right_frame, text="重复图片 (Duplicate)")
-        self.img_frame_dup.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
+        self.img_frame_dup = ttk.LabelFrame(self.scrollable_img_frame, text="重复图片 (Duplicate)")
+        self.img_frame_dup.pack(side=tk.LEFT, padx=10, pady=10, anchor="n")
         
-        self.lbl_img_dup = ttk.Label(self.img_frame_dup)
+        # Container with fixed size
+        self.container_dup = tk.Frame(self.img_frame_dup, width=400, height=400, bg="#f0f0f0")
+        self.container_dup.pack_propagate(False)
+        self.container_dup.pack()
+        
+        self.lbl_img_dup = ttk.Label(self.container_dup, text="等待选择...\n(No Image)", anchor="center")
         self.lbl_img_dup.pack(fill=tk.BOTH, expand=True)
+
+        # Force initial 50/50 split after UI is drawn
+        self._initial_sash_set = False
+        def set_initial_sash(event=None):
+            if self._initial_sash_set:
+                return
+            try:
+                w = self.compare_paned.winfo_width()
+                if w > 10: # Ensure valid width
+                    self.compare_paned.sashpos(0, w // 2)
+                    self._initial_sash_set = True
+                    # If called via event, unbind to stop checking
+                    if event:
+                        self.compare_paned.unbind("<Configure>")
+            except Exception:
+                pass
+        
+        # Bind to Configure to catch when window is actually sized
+        self.compare_paned.bind("<Configure>", set_initial_sash)
+        # Fallback delay
+        self.root.after(500, set_initial_sash)
 
     def load_report(self):
         path = self.report_path_var.get()
@@ -346,7 +500,7 @@ class FileDedupApp:
                         src = m.group(2) # original path
                         dst = m.group(3) # current path (in _重复)
                         dist = m.group(4)
-                        self.tree.insert("", tk.END, values=(dist, base, dst, src))
+                        self.tree.insert("", tk.END, values=(dist, base, src, dst))
                         count += 1
             print(f"Loaded {count} pairs from report.")
         except Exception as e:
@@ -361,9 +515,9 @@ class FileDedupApp:
         if not vals:
             return
         
-        # vals: (dist, base, dst)
+        # vals: (dist, base, src, dst)
         base_path = vals[1]
-        dup_path = vals[2]
+        dup_path = vals[3]
         
         self.show_image(self.lbl_img_base, base_path, "基准")
         self.show_image(self.lbl_img_dup, dup_path, "重复")
@@ -376,12 +530,12 @@ class FileDedupApp:
         
         item_id = sel[0]
         item = self.tree.item(item_id)
-        vals = item['values'] # (dist, base, dst, src)
+        vals = item['values'] # (dist, base, src, dst)
         if not vals or len(vals) < 4:
             return
 
-        dst_path = vals[2]
-        src_path = vals[3]
+        dst_path = vals[3]
+        src_path = vals[2]
         
         if not os.path.exists(dst_path):
             messagebox.showerror("错误", f"文件不存在，无法恢复:\n{dst_path}")
@@ -397,6 +551,15 @@ class FileDedupApp:
             import shutil
             shutil.move(dst_path, src_path)
             
+            # Remove from DB
+            try:
+                # Assume default DB path
+                conn = dedup_images.connect_db("file_dedup.db")
+                dedup_images.remove_move_record(conn, dst_path)
+                conn.close()
+            except Exception as e:
+                print(f"Warning: Failed to update DB: {e}")
+
             # Remove from list
             self.tree.delete(item_id)
             # Clear image preview
@@ -460,6 +623,70 @@ class FileDedupApp:
             self.run_in_thread(self._run_dedup_cmd, ["undo"])
 
 
+    # --- Context Menu Helpers ---
+    def sort_tree_column(self, col, reverse):
+        l = [(self.tree.set(k, col), k) for k in self.tree.get_children('')]
+        
+        # Try to sort as integer for distance
+        try:
+            l.sort(key=lambda t: int(t[0]), reverse=reverse)
+        except ValueError:
+            l.sort(reverse=reverse)
+
+        # Rearrange items in sorted positions
+        for index, (val, k) in enumerate(l):
+            self.tree.move(k, '', index)
+
+        # Toggle sort order for next click
+        self.tree.heading(col, command=lambda: self.sort_tree_column(col, not reverse))
+
+    def show_tree_menu(self, event):
+        item = self.tree.identify_row(event.y)
+        if item:
+            self.tree.selection_set(item)
+            self.tree_menu.post(event.x_root, event.y_root)
+
+    def copy_tree_value(self, col_name):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        item = self.tree.item(sel[0])
+        val = ""
+        if col_name == "base":
+            val = item['values'][1]
+        elif col_name == "duplicate":
+            val = item['values'][3]
+        elif col_name == "src_path":
+            val = item['values'][2]
+        
+        if val:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(val)
+            self.root.update()
+
+    def show_log_menu(self, event):
+        self.log_menu.post(event.x_root, event.y_root)
+
+    def copy_log_selection(self):
+        try:
+            sel = self.log_text.get(tk.SEL_FIRST, tk.SEL_LAST)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(sel)
+            self.root.update()
+        except tk.TclError:
+            pass # No selection
+
+    def select_all_log(self):
+        self.log_text.tag_add(tk.SEL, "1.0", tk.END)
+        self.log_text.mark_set(tk.INSERT, "1.0")
+        self.log_text.see(tk.INSERT)
+
+    def clear_log(self):
+        self.log_text.configure(state='normal')
+        self.log_text.delete(1.0, tk.END)
+        self.log_text.configure(state='disabled')
+
+
     # --- Helpers ---
     def browse_dir(self, var):
         d = filedialog.askdirectory()
@@ -475,6 +702,20 @@ class FileDedupApp:
             var.set(f)
     
 if __name__ == "__main__":
+    # Ensure single instance via socket
+    # We bind to a specific local port. If it fails, another instance is likely running.
+    instance_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # Port 54321 is chosen for this application
+        instance_socket.bind(('127.0.0.1', 54321))
+    except socket.error:
+        # Instance already running
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showwarning("提示", "程序已经运行中！\n请勿重复启动。")
+        root.destroy()
+        sys.exit(0)
+
     root = tk.Tk()
     app = FileDedupApp(root)
     

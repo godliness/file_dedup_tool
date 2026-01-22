@@ -136,34 +136,40 @@ def is_image_file(path: str) -> bool:
     return ext in {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tiff", ".webp"}
 
 
-def compute_dhash(path: str, hash_size: int = 32) -> Optional[int]:
-    if Image is None:
-        logger.error("Pillow未安装，请先安装：pip install Pillow")
-        raise RuntimeError("Pillow未安装，请先安装：pip install Pillow")
+import gc  # 显式导入gc模块
+
+def compute_dhash(image_path: str, hash_size: int = 8) -> Optional[int]:
     try:
-        with Image.open(path) as img:
-            img = img.convert("L")
+        # 使用上下文管理器确保尽早释放
+        with Image.open(image_path) as img:
+            # 1. Resize (LANCZOS for better quality downsampling)
+            # Use a slightly larger intermediate size if needed, but here direct resize is fine for hash
             img = img.resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+            
+            # 2. Grayscale
+            img = img.convert("L")
+            
             pixels = list(img.getdata())
-            width = hash_size + 1
-            diffs = []
-            for row in range(hash_size):
-                i = row * width
-                for col in range(hash_size):
-                    left = pixels[i + col]
-                    right = pixels[i + col + 1]
-                    diffs.append(1 if left < right else 0)
-            value = 0
-            for bit in diffs:
-                value = (value << 1) | bit
-            return value
-    except Exception as e:
-        logger.warning(f"dhash计算失败: {path} 错误: {e}")
+        
+        # Image对象在此处已关闭并可被回收
+        
+        diff = []
+        for row in range(hash_size):
+            for col in range(hash_size):
+                pixel_left = pixels[row * (hash_size + 1) + col]
+                pixel_right = pixels[row * (hash_size + 1) + col + 1]
+                diff.append(pixel_left > pixel_right)
+        
+        decimal_value = 0
+        for index, value in enumerate(diff):
+            if value:
+                decimal_value += 2**index
+                
+        return decimal_value
+    except Exception:
+        # logger.warning(f"无法计算哈希: {image_path} - {e}")
         return None
 
-
-def hamming(a: int, b: int) -> int:
-    return (a ^ b).bit_count()
 
 
 def list_image_files(root: str) -> List[str]:
@@ -176,7 +182,7 @@ def list_image_files(root: str) -> List[str]:
                 items.append(p)
             else:
                 logger.debug(f"非图片文件，已跳过: {p}")
-    return items
+    return sorted(items)
 
 
 def insert_image(conn: sqlite3.Connection, dataset_id: int, path: str, hash_val: int) -> None:
@@ -266,7 +272,15 @@ def move_damaged(src_root: str, bad_root: str, file_path: str, reason: str) -> s
     return dst
 
 
-import json
+
+
+def remove_move_record(conn: sqlite3.Connection, dst_path: str) -> None:
+    try:
+        conn.execute("DELETE FROM file_moves WHERE dst_path = ?", (dst_path,))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"删除移动记录失败: {e}")
+
 
 def undo_last_operation(conn: sqlite3.Connection) -> None:
     # 1. Find last execution
@@ -327,14 +341,14 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
     dataset_id = get_or_create_dataset(conn, dataset_name, hash_size)
     ensure_schema(conn)
     if workers is None:
-        cpu = os.cpu_count() or 1
-        workers = max(1, cpu * 2)
+        workers = os.cpu_count() or 1
     logger.info(f"开始去重 数据集={dataset_name} 目录={src_root} 阈值={threshold} 尺寸={hash_size} 并发={workers}")
     files = list_image_files(src_root)
     logger.info(f"发现图片文件: {len(files)}")
-    existing = fetch_existing_hashes(conn, dataset_id)
-    existing_paths = {p for p, _ in existing}
-    existing_hashes = [h for _, h in existing]
+    existing_data = fetch_existing_hashes(conn, dataset_id)
+    existing_paths = {p for p, _ in existing_data}
+    existing_paths_list = [p for p, _ in existing_data]
+    existing_hashes = [h for _, h in existing_data]
     dup_root = src_root.rstrip("\\/") + "_重复"
     bad_root = src_root.rstrip("\\/") + "_损坏"
     ensure_dir(dup_root)
@@ -344,7 +358,7 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
     dup_report_path = os.path.join(dup_root, f"重复报告_{RUN_TS}.txt")
     bad_report_path = os.path.join(bad_root, f"损坏报告_{RUN_TS}.txt")
     
-    undo_log_path = os.path.join(dup_root, f"undo_log_{RUN_TS}.json") # Kept for compatibility but not primary
+
     
     # Record Execution
     try:
@@ -402,6 +416,14 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
     if to_process:
         zero_files: List[str] = []
         to_hash: List[str] = []
+        
+        # Check stop before starting expensive operations
+        if STOP_EVENT.is_set():
+            logger.info("任务启动前检测到停止信号，已取消")
+            return inserted, moved, details
+
+        # --- [多线程并行区域] ---
+        # 并行检查文件大小 (IO操作)
         with ThreadPoolExecutor(max_workers=workers) as cex:
             flags = list(cex.map(_is_zero_size, to_process))
         for f, is_zero in zip(to_process, flags):
@@ -409,34 +431,53 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
                 zero_files.append(f)
             else:
                 to_hash.append(f)
+        
         if zero_files:
-            if not dam_handler_added:
-                fh2 = logging.FileHandler(bad_report_path, mode="a", encoding="utf-8")
-                fh2.setLevel(logging.INFO)
-                fh2.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-                dam_logger.addHandler(fh2)
-                dam_logger.propagate = False
-                dam_logger.info(f"数据集={dataset_name} 扫描目录={src_root} 总文件数={len(files)}")
-                dam_handler_added = True
-            with ThreadPoolExecutor(max_workers=workers) as mex:
-                results = list(mex.map(lambda p: (p, move_damaged(src_root, bad_root, p, "空文件")), zero_files))
-            for f0, dst_bad0 in results:
-                damaged += 1
-                processed += 1
-                # Log damage move to DB
-                try:
-                    conn.execute("INSERT INTO file_moves(execution_id, src_path, dst_path, move_type) VALUES(?, ?, ?, ?)", (RUN_TS, f0, dst_bad0, "damaged"))
-                except Exception:
-                    pass
-                dam_logger.info(f"[OP_LOG] {{'type': 'move', 'src': '{f0}', 'dst': '{dst_bad0}'}}")
+            if STOP_EVENT.is_set():
+                logger.info("检测到中断，停止处理空文件")
+            else:
+                if not dam_handler_added:
+                    fh2 = logging.FileHandler(bad_report_path, mode="a", encoding="utf-8")
+                    fh2.setLevel(logging.INFO)
+                    fh2.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+                    dam_logger.addHandler(fh2)
+                    dam_logger.propagate = False
+                    dam_logger.info(f"数据集={dataset_name} 扫描目录={src_root} 总文件数={len(files)}")
+                    dam_handler_added = True
+                with ThreadPoolExecutor(max_workers=workers) as mex:
+                    results = list(mex.map(lambda p: (p, move_damaged(src_root, bad_root, p, "空文件")), zero_files))
+                for f0, dst_bad0 in results:
+                    if STOP_EVENT.is_set():
+                         break
+                    damaged += 1
+                    processed += 1
+                    # Log damage move to DB
+                    try:
+                        conn.execute("INSERT INTO file_moves(execution_id, src_path, dst_path, move_type) VALUES(?, ?, ?, ?)", (RUN_TS, f0, dst_bad0, "damaged"))
+                    except Exception:
+                        pass
+                    dam_logger.info(f"[OP_LOG] {{'type': 'move', 'src': '{f0}', 'dst': '{dst_bad0}'}}")
 
-                if processed % step == 0 or processed == total_files or (time.time() - last_print) >= 5:
-                    last_print = time.time()
-                    logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files)}%)")
-        if to_hash:
+                    if processed % step == 0 or processed == total_files or (time.time() - last_print) >= 5:
+                        last_print = time.time()
+                        logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files)}%)")
+                        if processed % 1000 == 0:
+                            gc.collect()
+        
+        if to_hash and not STOP_EVENT.is_set():
             with ThreadPoolExecutor(max_workers=workers) as ex:
+                # --- [多线程并行区域] ---
+                # compute_dhash 函数在后台线程池中并行运行
+                # 包含：图片读取(IO)、解码、缩放、灰度转换(CPU密集)
+                # ex.map 保证返回结果的顺序与输入列表 to_hash 严格一致
                 iterator = ex.map(lambda p: compute_dhash(p, hash_size), to_hash)
+                
                 bad_hash_files: List[str] = []
+                
+                # --- [主线程串行区域] ---
+                # 主线程在此处阻塞，等待 iterator 按顺序吐出结果
+                # 以下所有逻辑（比对、数据库写入、文件移动）均在主线程串行执行
+                # 因此不需要锁，也没有并发竞争问题
                 for f, hv in zip(to_hash, iterator):
                     if STOP_EVENT.is_set():
                         try:
@@ -455,11 +496,16 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
                     best_dist = None
                     best_path = None
                     if existing_hashes:
-                        for ep, eh in existing:
-                            d = hamming(hv, eh)
+                        for i, eh in enumerate(existing_hashes):
+                            d = (hv ^ eh).bit_count()
+                            if d <= threshold:
+                                best_dist = d
+                                best_path = existing_paths_list[i]
+                                break
+                            
                             if best_dist is None or d < best_dist:
                                 best_dist = d
-                                best_path = ep
+                                best_path = existing_paths_list[i]
                     is_dup = best_dist is not None and best_dist <= threshold
                     if is_dup:
                         dst = move_duplicate(src_root, dup_root, f, best_dist if best_dist is not None else -1, best_path)
@@ -479,12 +525,16 @@ def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, t
                             rep_logger.info(f"[OP_LOG] {{'type': 'insert', 'id': {new_id}}}")
                         existing_paths.add(f)
                         existing_hashes.append(hv)
-                        existing.append((f, hv))
+                        existing_paths_list.append(f)
                         inserted += 1
                     processed += 1
                     if processed % step == 0 or processed == total_files or (time.time() - last_print) >= 5:
                         last_print = time.time()
                         logger.info(f"处理进度: {processed}/{total_files} ({int(processed * 100 / total_files)}%)")
+                        try:
+                            conn.commit()
+                        except Exception:
+                            pass
                 if bad_hash_files:
                     if not dam_handler_added:
                         fh2 = logging.FileHandler(bad_report_path, mode="a", encoding="utf-8")
