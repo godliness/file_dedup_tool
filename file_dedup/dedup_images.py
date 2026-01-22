@@ -64,6 +64,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         """
     )
     
+    # Attempt to add hash_size column to datasets if not exists
+    try:
+        conn.execute("ALTER TABLE datasets ADD COLUMN hash_size INTEGER")
+    except Exception:
+        pass
+    
     # New tables for Undo
     conn.execute(
         """
@@ -92,17 +98,30 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     logger.debug("数据库结构已确保")
 
 
-def get_or_create_dataset(conn: sqlite3.Connection, name: str) -> int:
-    cur = conn.execute("SELECT id FROM datasets WHERE name = ?", (name,))
+def get_or_create_dataset(conn: sqlite3.Connection, name: str, hash_size: Optional[int] = None) -> int:
+    cur = conn.execute("SELECT id, hash_size FROM datasets WHERE name = ?", (name,))
     row = cur.fetchone()
     if row:
-        logger.info(f"使用已存在数据集: {name}")
-        return row[0]
+        did, stored_size = row
+        if hash_size is not None:
+            if stored_size is not None:
+                if stored_size != hash_size:
+                    raise ValueError(f"数据集 '{name}' 已绑定 Hash Size = {stored_size}，当前请求为 {hash_size}。不允许混合使用不同 Hash Size。")
+            else:
+                # First time binding hash size to an existing dataset (migration scenario)
+                conn.execute("UPDATE datasets SET hash_size = ? WHERE id = ?", (hash_size, did))
+                conn.commit()
+                logger.info(f"更新数据集 '{name}' 绑定 Hash Size = {hash_size}")
+                stored_size = hash_size
+        
+        logger.info(f"使用已存在数据集: {name} (Hash Size: {stored_size})")
+        return did
+    
     ts = int(time.time())
-    conn.execute("INSERT INTO datasets(name, created_at) VALUES(?, ?)", (name, ts))
+    conn.execute("INSERT INTO datasets(name, created_at, hash_size) VALUES(?, ?, ?)", (name, ts, hash_size))
     conn.commit()
     did = conn.execute("SELECT id FROM datasets WHERE name = ?", (name,)).fetchone()[0]
-    logger.info(f"创建数据集: {name}")
+    logger.info(f"创建数据集: {name} (Hash Size: {hash_size})")
     return did
 
 
@@ -305,7 +324,7 @@ def undo_last_operation(conn: sqlite3.Connection) -> None:
 
 
 def dedupe_dataset(conn: sqlite3.Connection, dataset_name: str, src_root: str, threshold: int, hash_size: int, workers: Optional[int] = None) -> Tuple[int, int, List[Tuple[str, str, int]]]:
-    dataset_id = get_or_create_dataset(conn, dataset_name)
+    dataset_id = get_or_create_dataset(conn, dataset_name, hash_size)
     ensure_schema(conn)
     if workers is None:
         cpu = os.cpu_count() or 1

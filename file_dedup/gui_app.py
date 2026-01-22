@@ -7,6 +7,8 @@ import queue
 import logging
 import time
 import re
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 
 # Import the main script
 import dedup_images
@@ -16,6 +18,21 @@ try:
 except ImportError:
     Image = None
     ImageTk = None
+
+# Async Image Loader Helper
+@lru_cache(maxsize=100)
+def load_image_data(path, max_w, max_h):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        pil_img = Image.open(path)
+        # Resize to fit reasonable area
+        w, h = pil_img.size
+        scale = min(max_w/w, max_h/h, 1.0)
+        new_w, new_h = int(w * scale), int(h * scale)
+        return pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    except Exception:
+        return None
 
 class TextHandler(logging.Handler):
     def __init__(self, log_queue):
@@ -45,6 +62,7 @@ class FileDedupApp:
         self.root.geometry("1000x700")
 
         self.log_queue = queue.Queue()
+        self.image_executor = ThreadPoolExecutor(max_workers=2)
         
         # Setup Logging
         self.setup_logging()
@@ -102,14 +120,19 @@ class FileDedupApp:
 
     def poll_log_queue(self):
         try:
-            while True:
-                msg = self.log_queue.get_nowait()
-                self.log_text.configure(state='normal')
-                self.log_text.insert(tk.END, msg + "\n")
-                self.log_text.see(tk.END)
-                self.log_text.configure(state='disabled')
+            messages = []
+            # Fetch up to 1000 messages to prevent freezing
+            for _ in range(1000):
+                messages.append(self.log_queue.get_nowait())
         except queue.Empty:
             pass
+        
+        if messages:
+            self.log_text.configure(state='normal')
+            self.log_text.insert(tk.END, "\n".join(messages) + "\n")
+            self.log_text.see(tk.END)
+            self.log_text.configure(state='disabled')
+            
         self.root.after(100, self.poll_log_queue)
 
     def run_in_thread(self, target, *args):
@@ -255,6 +278,9 @@ class FileDedupApp:
         ttk.Entry(top_frame, textvariable=self.report_path_var, width=50).pack(side=tk.LEFT, padx=5)
         ttk.Button(top_frame, text="浏览...", command=lambda: self.browse_file(self.report_path_var)).pack(side=tk.LEFT, padx=5)
         ttk.Button(top_frame, text="加载报告", command=self.load_report).pack(side=tk.LEFT, padx=5)
+        
+        # Withdraw Button
+        ttk.Button(top_frame, text="撤销选中", command=self.withdraw_selected).pack(side=tk.LEFT, padx=5)
 
         # Main Content: PanedWindow
         paned = ttk.PanedWindow(frame, orient=tk.HORIZONTAL)
@@ -264,14 +290,16 @@ class FileDedupApp:
         left_frame = ttk.Frame(paned)
         paned.add(left_frame, weight=1)
         
-        columns = ("distance", "base", "duplicate")
+        columns = ("distance", "base", "duplicate", "src_path")
         self.tree = ttk.Treeview(left_frame, columns=columns, show="headings")
         self.tree.heading("distance", text="距离")
         self.tree.heading("base", text="基准图片")
         self.tree.heading("duplicate", text="重复图片 (已剪切)")
+        # src_path is hidden (not showing heading) but stored
         self.tree.column("distance", width=50)
         self.tree.column("base", width=150)
         self.tree.column("duplicate", width=150)
+        self.tree.column("src_path", width=0, stretch=False) # Hidden column
         
         vsb = ttk.Scrollbar(left_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
@@ -315,10 +343,10 @@ class FileDedupApp:
                     m = re.search(r"基准=(.*?) 剪切源=(.*?) 剪切目标=(.*?) 距离=(\d+)", line)
                     if m:
                         base = m.group(1)
-                        # src = m.group(2) # original path
+                        src = m.group(2) # original path
                         dst = m.group(3) # current path (in _重复)
                         dist = m.group(4)
-                        self.tree.insert("", tk.END, values=(dist, base, dst))
+                        self.tree.insert("", tk.END, values=(dist, base, dst, src))
                         count += 1
             print(f"Loaded {count} pairs from report.")
         except Exception as e:
@@ -340,31 +368,79 @@ class FileDedupApp:
         self.show_image(self.lbl_img_base, base_path, "基准")
         self.show_image(self.lbl_img_dup, dup_path, "重复")
 
+    def withdraw_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("提示", "请先选择一条记录")
+            return
+        
+        item_id = sel[0]
+        item = self.tree.item(item_id)
+        vals = item['values'] # (dist, base, dst, src)
+        if not vals or len(vals) < 4:
+            return
+
+        dst_path = vals[2]
+        src_path = vals[3]
+        
+        if not os.path.exists(dst_path):
+            messagebox.showerror("错误", f"文件不存在，无法恢复:\n{dst_path}")
+            return
+            
+        if os.path.exists(src_path):
+            if not messagebox.askyesno("覆盖确认", f"原位置已有文件，是否覆盖？\n{src_path}"):
+                return
+                
+        try:
+            # Ensure src directory exists
+            os.makedirs(os.path.dirname(src_path), exist_ok=True)
+            import shutil
+            shutil.move(dst_path, src_path)
+            
+            # Remove from list
+            self.tree.delete(item_id)
+            # Clear image preview
+            self.lbl_img_dup.config(image='', text="重复图片 (Duplicate)\n已恢复")
+            
+            messagebox.showinfo("成功", "文件已恢复原位")
+        except Exception as e:
+            messagebox.showerror("失败", f"恢复文件失败:\n{e}")
+
     def show_image(self, label_widget, path, title_prefix):
-        if not path or not os.path.exists(path):
-            label_widget.config(image='', text=f"{title_prefix}\n文件不存在:\n{path}")
+        if not path:
+            label_widget.config(image='', text=f"{title_prefix}\n文件路径为空")
             return
         
         if Image is None:
             label_widget.config(text="Pillow库未安装，无法显示图片")
             return
 
-        try:
-            pil_img = Image.open(path)
-            # Resize to fit reasonable area
-            w, h = pil_img.size
-            max_w, max_h = 400, 400
-            
-            scale = min(max_w/w, max_h/h, 1.0)
-            new_w, new_h = int(w * scale), int(h * scale)
-            
-            pil_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-            tk_img = ImageTk.PhotoImage(pil_img)
-            
-            label_widget.config(image=tk_img, text=f"{title_prefix}\n{os.path.basename(path)}")
-            label_widget.image = tk_img # Keep reference
-        except Exception as e:
-            label_widget.config(image='', text=f"{title_prefix}\n无法加载图片:\n{e}")
+        # Show loading state
+        label_widget.config(image='', text=f"{title_prefix}\n加载中...")
+        
+        # Async load
+        future = self.image_executor.submit(load_image_data, path, 400, 400)
+        
+        def on_done(f):
+            try:
+                pil_img = f.result()
+                # Schedule UI update on main thread
+                self.root.after(0, lambda: self.update_image_label(label_widget, pil_img, title_prefix, path))
+            except Exception:
+                pass
+                
+        future.add_done_callback(on_done)
+
+    def update_image_label(self, label_widget, pil_img, title_prefix, path):
+        if pil_img:
+            try:
+                tk_img = ImageTk.PhotoImage(pil_img)
+                label_widget.config(image=tk_img, text=f"{title_prefix}\n{os.path.basename(path)}")
+                label_widget.image = tk_img # Keep reference
+            except Exception as e:
+                label_widget.config(image='', text=f"{title_prefix}\n显示失败:\n{e}")
+        else:
+            label_widget.config(image='', text=f"{title_prefix}\n文件不存在或无法读取:\n{os.path.basename(path)}")
 
     # --- Undo Tab ---
     def create_undo_tab(self):
